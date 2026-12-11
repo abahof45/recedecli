@@ -77,10 +77,3 @@ Issues, bug reports, provider compatibility notes, and improvements to documenta
 
 Add the project's actual license here and include its license file before publishing. Do not assume a license.
 
-## Project links
-
-Replace these placeholders with the official repository, releases, issue tracker, and website URLs:
-
-- Repository: `YOUR_REPOSITORY_URL`
-- Releases: `YOUR_RELEASES_URL`
-- Website: `YOUR_GITHUB_PAGES_URL`
