@@ -1,0 +1,3565 @@
+#!/bin/sh
+# recede - free models from many providers in one terminal coding agent.
+# Pure POSIX shell. Uses curl for HTTP and jq for JSON.
+# Version 1.0.0
+
+RECEDE_VERSION="1.0.0"
+APP_NAME="recede"
+TAB=$(printf '\t')
+CR=$(printf '\r')
+ESC=$(printf '\033')
+NL='
+'
+
+# ---------------------------------------------------------------------------
+# Globals
+# ---------------------------------------------------------------------------
+CONFIG=""
+CONFIG_FILE=""
+CONFIG_DIR=""
+WORKDIR=""
+TMPDIR_R=""
+ORIG_STTY=""
+SPIN_PID=""
+SPIN_STOP_FILE=""
+SPIN_ACTIVE=0
+C_ON=0
+IS_TTY=0
+INTERACTIVE=0
+BUSY=0
+INTERRUPTED=0
+YOLO=0
+VERBOSE=0
+NO_BROWSER=0
+NO_CLEAR=0
+ALWAYS_ALLOW=0
+EXIT_REQUESTED=0
+ASK_RESULT=""
+
+# CLI arguments
+ARG_HELP=0
+ARG_VERSION=0
+ARG_PROVIDER=""
+ARG_MODEL=""
+ARG_CWD=""
+ARG_PRINT=""
+ARG_LIST_PROVIDERS=0
+ARG_LIST_MODELS=0
+ARG_MODELS_PROVIDER=""
+ARG_LOGIN=0
+ARG_LOGIN_PROVIDER=""
+ARG_LOGOUT=0
+ARG_LOGOUT_PROVIDER=""
+ARG_SHOW_CONFIG=0
+ARG_DOCTOR=0
+
+# Provider state (set by load_provider)
+P_ID=""
+P_NAME=""
+P_BLURB=""
+P_KIND=""
+P_BADGE=""
+P_NOTE=""
+P_BASE=""
+P_KEY_URL=""
+P_DOCS_URL=""
+P_ENVS=""
+P_KEY_REQUIRED=0
+P_ANON_KEY=""
+P_NATIVE_TOOLS="yes"
+P_EXTRA_FIELD=""
+P_EXTRA_ENV=""
+P_EXTRA_URL=""
+P_EXTRA_HINT=""
+P_FILTER=""
+P_FIXED_MODELS=""
+P_FALLBACK_MODELS=""
+P_LOCAL=0
+
+# Model discovery state
+MODELS_TSV=""
+MODEL_SOURCE=""
+MODEL_WARNING=""
+DISCOVER_ERR=""
+DISCOVER_ERR_STATUS=""
+DISCOVER_AUTH_FAIL=0
+
+# Agent state
+A_PROVIDER=""
+A_MODEL=""
+A_NAME=""
+A_BASE=""
+A_KEY=""
+A_EXTRA=""
+A_NATIVE_TOOLS="yes"
+TOOL_MODE="native"
+CONV_FILE=""
+REQ_FILE=""
+RESP_FILE=""
+TOOL_EVENTS_FILE=""
+TOOL_FINAL_FILE=""
+TOOL_ITEMS_FILE=""
+TOOL_ARGS_FILE=""
+TOOL_RESULT_FILE=""
+TOOL_RESULT_SUMMARY=""
+TOOL_RESULT_OK=1
+STREAM_ERR_FILE=""
+STREAM_HEADER_DONE=""
+RAW_BODY_FILE=""
+HEADERS_FILE=""
+CURL_ERR_FILE=""
+JQ_ERR_FILE=""
+SYS_FILE=""
+TOOLS_JSON_FILE=""
+JQ_PRELUDE=""
+API_ERR_MESSAGE=""
+API_ERR_STATUS=""
+API_ERR_RAW=""
+AGENT_ERR_MESSAGE=""
+AGENT_ERR_HINT=""
+
+# ---------------------------------------------------------------------------
+# Basic helpers
+# ---------------------------------------------------------------------------
+die() {
+  printf '%s\n' "recede: $*" >&2
+  exit 1
+}
+
+trim() {
+  printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+clip() {
+  # clip TEXT MAX (plain text only)
+  _text=$1
+  _max=$2
+  if [ "${#_text}" -le "$_max" ]; then
+    printf '%s' "$_text"
+  else
+    printf '%s…' "$(printf '%s' "$_text" | cut -c "1-$((_max - 1))")"
+  fi
+}
+
+repeat_char() {
+  # repeat_char CHAR COUNT
+  _ch=$1
+  _n=$2
+  _out=""
+  while [ "$_n" -gt 0 ]; do
+    _out="${_out}${_ch}"
+    _n=$((_n - 1))
+  done
+  printf '%s' "$_out"
+}
+
+ui_width() {
+  # Width of the terminal, kept in a safe range so rows never wrap badly.
+  _w=$(tput cols 2>/dev/null < /dev/tty || true)
+  case "$_w" in ''|*[!0-9]*) _w=${COLUMNS:-} ;; esac
+  case "$_w" in ''|*[!0-9]*) _w=88 ;; esac
+  if [ "$_w" -lt 40 ]; then _w=40; fi
+  if [ "$_w" -gt 100 ]; then _w=100; fi
+  printf '%s' "$_w"
+}
+
+# ---------------------------------------------------------------------------
+# Colors and styling
+# ---------------------------------------------------------------------------
+init_color() {
+  C_ON=0
+  COLOR_DEPTH=none
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != "dumb" ]; then
+    C_ON=1
+    case "${COLORTERM:-}" in
+      truecolor|24bit) COLOR_DEPTH=true ;;
+    esac
+    if [ "$COLOR_DEPTH" = none ]; then
+      case "${TERM:-}" in
+        *-256color|*-direct|screen*|tmux*|*-kitty*|alacritty*) COLOR_DEPTH=256 ;;
+        *) COLOR_DEPTH=basic ;;
+      esac
+    fi
+  fi
+}
+
+set_no_color() {
+  C_ON=0
+  COLOR_DEPTH=none
+  NO_COLOR=1
+}
+
+color_code() {
+  # color_code ROLE -> SGR color code for the current terminal
+  case "$1" in
+    accent)  case "$COLOR_DEPTH" in true) printf '38;2;255;138;76' ;; 256) printf '38;5;209' ;; *) printf '33' ;; esac ;;
+    accent2) case "$COLOR_DEPTH" in true) printf '38;2;125;211;252' ;; 256) printf '38;5;117' ;; *) printf '36' ;; esac ;;
+    green)   case "$COLOR_DEPTH" in true) printf '38;2;134;239;172' ;; 256) printf '38;5;157' ;; *) printf '32' ;; esac ;;
+    red)     case "$COLOR_DEPTH" in true) printf '38;2;248;113;113' ;; 256) printf '38;5;210' ;; *) printf '31' ;; esac ;;
+    amber)   case "$COLOR_DEPTH" in true) printf '38;2;251;191;36' ;; 256) printf '38;5;214' ;; *) printf '33' ;; esac ;;
+    violet)  case "$COLOR_DEPTH" in true) printf '38;2;192;132;252' ;; 256) printf '38;5;141' ;; *) printf '35' ;; esac ;;
+    muted)   case "$COLOR_DEPTH" in true) printf '38;2;139;148;158' ;; 256) printf '38;5;245' ;; *) printf '90' ;; esac ;;
+    *)       case "$COLOR_DEPTH" in true) printf '38;2;230;237;243' ;; 256) printf '38;5;255' ;; *) printf '37' ;; esac ;;
+  esac
+}
+
+paint() {
+  # paint ROLE TEXT
+  if [ "$C_ON" != 1 ]; then printf '%s' "$2"; return 0; fi
+  printf '%s[%sm%s%s[0m' "$ESC" "$(color_code "$1")" "$2" "$ESC"
+}
+
+fg() {
+  # fg R G B TEXT (truecolor only; plain text on other terminals)
+  if [ "$C_ON" = 1 ] && [ "$COLOR_DEPTH" = true ]; then
+    printf '%s[38;2;%s;%s;%sm%s%s[0m' "$ESC" "$1" "$2" "$3" "$4" "$ESC"
+  else
+    printf '%s' "$4"
+  fi
+}
+
+accent() { paint accent "$1"; }
+accent2() { paint accent2 "$1"; }
+green() { paint green "$1"; }
+red() { paint red "$1"; }
+amber() { paint amber "$1"; }
+violet() { paint violet "$1"; }
+muted() { paint muted "$1"; }
+textc() { paint text "$1"; }
+
+field() {
+  # field LABEL VALUE -> one aligned row, label column is 9 characters
+  printf '  %s  %s\n' "$(dim "$(printf '%-9s' "$1")")" "$2"
+}
+
+bold() {
+  if [ "$C_ON" = 1 ]; then printf '%s[1m%s%s[0m' "$ESC" "$1" "$ESC"; else printf '%s' "$1"; fi
+}
+
+dim() {
+  if [ "$C_ON" = 1 ]; then printf '%s[2m%s%s[0m' "$ESC" "$1" "$ESC"; else printf '%s' "$1"; fi
+}
+
+italic() {
+  if [ "$C_ON" = 1 ]; then printf '%s[3m%s%s[0m' "$ESC" "$1" "$ESC"; else printf '%s' "$1"; fi
+}
+
+underline() {
+  if [ "$C_ON" = 1 ]; then printf '%s[4m%s%s[0m' "$ESC" "$1" "$ESC"; else printf '%s' "$1"; fi
+}
+
+gradient_word() {
+  _w=$1
+  if [ "$C_ON" != 1 ]; then printf '%s' "$_w"; return; fi
+  if [ "$COLOR_DEPTH" != true ]; then accent "$_w"; return; fi
+  _i=0
+  _out=""
+  while [ "$_i" -lt "${#_w}" ]; do
+    _ch=$(printf '%s' "$_w" | cut -c "$((_i + 1))")
+    case "$_i" in
+      0) _col="255;138;76" ;;
+      1) _col="255;160;88" ;;
+      2) _col="250;186;110" ;;
+      3) _col="226;196;150" ;;
+      4) _col="190;170;232" ;;
+      *) _col="160;160;255" ;;
+    esac
+    _out="${_out}${ESC}[1;38;2;${_col}m${_ch}"
+    _i=$((_i + 1))
+  done
+  printf '%s%s[0m' "$_out" "$ESC"
+}
+
+# ---------------------------------------------------------------------------
+# Cleanup and signals
+# ---------------------------------------------------------------------------
+cleanup() {
+  if [ "$SPIN_ACTIVE" = 1 ] && [ -n "$SPIN_STOP_FILE" ]; then
+    : > "$SPIN_STOP_FILE" 2>/dev/null || true
+  fi
+  if [ -n "${SPIN_PID:-}" ]; then
+    kill "$SPIN_PID" 2>/dev/null || true
+    wait "$SPIN_PID" 2>/dev/null || true
+    SPIN_PID=""
+  fi
+  if [ -n "${ORIG_STTY:-}" ] && [ -r /dev/tty ]; then
+    stty "$ORIG_STTY" < /dev/tty 2>/dev/null || true
+  fi
+  if [ -n "${TMPDIR_R:-}" ] && [ -d "$TMPDIR_R" ]; then
+    if [ "${RECEDE_KEEP_TMP:-0}" = "1" ]; then
+      printf 'recede: kept temp folder: %s\n' "$TMPDIR_R" >&2
+    else
+      rm -rf "$TMPDIR_R" 2>/dev/null || true
+    fi
+  fi
+}
+
+on_int() {
+  if [ "$BUSY" = 1 ]; then
+    INTERRUPTED=1
+    printf '\n' >&2
+  else
+    printf '\n' >&2
+    cleanup
+    trap - EXIT INT TERM HUP
+    exit 130
+  fi
+}
+
+on_term() {
+  cleanup
+  trap - EXIT INT TERM HUP
+  exit 143
+}
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+default_config() {
+  printf '%s' '{"version":1,"provider":"","model":"","keys":{},"models":{},"providerOptions":{},"customProviders":[]}'
+}
+
+init_paths() {
+  if [ -n "${RECEDE_CONFIG_DIR:-}" ]; then
+    CONFIG_DIR=$RECEDE_CONFIG_DIR
+  else
+    CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/recede"
+  fi
+  CONFIG_FILE="$CONFIG_DIR/config.json"
+  CONFIG=$(default_config)
+  if [ -f "$CONFIG_FILE" ]; then
+    _loaded=$(cat "$CONFIG_FILE" 2>/dev/null || true)
+    if printf '%s' "$_loaded" | jq -e 'type == "object"' >/dev/null 2>&1; then
+      CONFIG=$(printf '%s' "$_loaded" | jq -c '
+        . + {version:1}
+        | .provider = (.provider // "")
+        | .model = (.model // "")
+        | .keys = (.keys // {})
+        | .models = (.models // {})
+        | .providerOptions = (.providerOptions // {})
+        | .customProviders = (.customProviders // [])
+      ' 2>/dev/null) || CONFIG=$(default_config)
+    else
+      printf '  %s Config file is not valid JSON. Using defaults: %s\n' "$(amber '!')" "$CONFIG_FILE" >&2
+    fi
+  fi
+}
+
+save_config() {
+  mkdir -p "$CONFIG_DIR" 2>/dev/null || true
+  chmod 700 "$CONFIG_DIR" 2>/dev/null || true
+  _tmp="$CONFIG_FILE.tmp.$$"
+  ( umask 077; printf '%s\n' "$CONFIG" | jq '.' > "$_tmp" ) || return 1
+  chmod 600 "$_tmp" 2>/dev/null || true
+  mv "$_tmp" "$CONFIG_FILE" || return 1
+}
+
+cfg_get() {
+  printf '%s' "$CONFIG" | jq -r "$1" 2>/dev/null
+}
+
+cfg_set_str() {
+  CONFIG=$(printf '%s' "$CONFIG" | jq -c --arg k "$1" --arg v "$2" '.[$k] = $v') || return 1
+}
+
+cfg_set_key() {
+  CONFIG=$(printf '%s' "$CONFIG" | jq -c --arg id "$1" --arg v "$2" '.keys[$id] = $v') || return 1
+}
+
+cfg_del_key() {
+  CONFIG=$(printf '%s' "$CONFIG" | jq -c --arg id "$1" 'del(.keys[$id])') || return 1
+}
+
+cfg_set_model_for() {
+  CONFIG=$(printf '%s' "$CONFIG" | jq -c --arg id "$1" --arg m "$2" '.models[$id] = $m') || return 1
+}
+
+cfg_set_option() {
+  CONFIG=$(printf '%s' "$CONFIG" | jq -c --arg id "$1" --arg f "$2" --arg v "$3" '.providerOptions[$id][$f] = $v') || return 1
+}
+
+cfg_get_option() {
+  printf '%s' "$CONFIG" | jq -r --arg id "$1" --arg f "$2" '.providerOptions[$id][$f] // empty' 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# Provider catalog
+# ---------------------------------------------------------------------------
+builtin_provider_ids() {
+  printf '%s\n' \
+    gemini openrouter groq cerebras cohere zai nvidia sambanova \
+    cloudflare requesty typhoon kilo ovh llm7 aihorde \
+    ollama lmstudio llamacpp
+}
+
+all_provider_ids() {
+  builtin_provider_ids
+  printf '%s' "$CONFIG" | jq -r '.customProviders[]?.id' 2>/dev/null
+}
+
+load_provider() {
+  P_ID=$1
+  P_NAME=""
+  P_BLURB=""
+  P_KIND=""
+  P_BADGE=""
+  P_NOTE=""
+  P_BASE=""
+  P_KEY_URL=""
+  P_DOCS_URL=""
+  P_ENVS=""
+  P_KEY_REQUIRED=0
+  P_ANON_KEY=""
+  P_NATIVE_TOOLS="yes"
+  P_EXTRA_FIELD=""
+  P_EXTRA_ENV=""
+  P_EXTRA_URL=""
+  P_EXTRA_HINT=""
+  P_FILTER=""
+  P_FIXED_MODELS=""
+  P_FALLBACK_MODELS=""
+  P_LOCAL=0
+
+  case "$P_ID" in
+    gemini)
+      P_NAME="Google Gemini"
+      P_BLURB="Free tier for Gemini Flash and Gemma models"
+      P_KIND="free-tier"; P_BADGE="free tier"
+      P_NOTE="Free tier on selected Gemini Flash and Gemma models. Limits are per project. Free-tier prompts may be used to improve Google products."
+      P_BASE="https://generativelanguage.googleapis.com/v1beta/openai"
+      P_KEY_URL="https://aistudio.google.com/apikey"
+      P_DOCS_URL="https://ai.google.dev/gemini-api/docs/openai"
+      P_ENVS="GEMINI_API_KEY GOOGLE_API_KEY"
+      P_KEY_REQUIRED=1
+      P_FILTER="gemini"
+      P_FALLBACK_MODELS='gemini-4-hydrogen
+gemini-3.8-flash
+gemini-3.6-flash
+gemini-3.5-flash-lite
+gemini-3.1-flash-lite
+gemini-3-flash-preview'
+      ;;
+    openrouter)
+      P_NAME="OpenRouter"
+      P_BLURB="Many free models with IDs ending in :free"
+      P_KIND="free-models"; P_BADGE="free models"
+      P_NOTE="Free model variants end in :free. About 20 requests/min and 50 requests/day, or 1,000/day after a one-time 10 USD credit purchase."
+      P_BASE="https://openrouter.ai/api/v1"
+      P_KEY_URL="https://openrouter.ai/settings/keys"
+      P_DOCS_URL="https://openrouter.ai/docs/api-reference/limits"
+      P_ENVS="OPENROUTER_API_KEY"
+      P_KEY_REQUIRED=1
+      P_FILTER="openrouter"
+      P_FALLBACK_MODELS='openrouter/free
+z-ai/glm-5.3:free
+nvidia/nemotron-3-ultra-550b-a55b:free
+nvidia/nemotron-3.5-lightning:free
+google/gemma-4-31b-it:free
+prime-intellect/intellect-4:free
+recursive/flint-v1.1:free'
+      ;;
+    groq)
+      P_NAME="Groq"
+      P_BLURB="Fast free plan for open chat models"
+      P_KIND="free-tier"; P_BADGE="free tier"
+      P_NOTE="Free plan. Limits are per model, for example 30 requests/min and 1,000 requests/day. No card is needed for the free plan."
+      P_BASE="https://api.groq.com/openai/v1"
+      P_KEY_URL="https://console.groq.com/keys"
+      P_DOCS_URL="https://console.groq.com/docs/rate-limits"
+      P_ENVS="GROQ_API_KEY"
+      P_KEY_REQUIRED=1
+      P_FILTER="groq"
+      P_FALLBACK_MODELS='openai/gpt-oss-120b
+openai/gpt-oss-20b
+qwen/qwen3.8-27b'
+      ;;
+    cerebras)
+      P_NAME="Cerebras"
+      P_BLURB="Very fast inference with free trial credits"
+      P_KIND="trial"; P_BADGE="trial credits"
+      P_NOTE="Free trial credits for new accounts (about 5 USD for 30 days). A payment card may be required to activate API access."
+      P_BASE="https://api.cerebras.ai/v1"
+      P_KEY_URL="https://cloud.cerebras.ai/"
+      P_DOCS_URL="https://inference-docs.cerebras.ai/support/rate-limits"
+      P_ENVS="CEREBRAS_API_KEY"
+      P_KEY_REQUIRED=1
+      P_FILTER="cerebras"
+      P_FALLBACK_MODELS='gpt-oss-120b
+qwen-3.8-27b
+inkling-2-small'
+      ;;
+    cohere)
+      P_NAME="Cohere"
+      P_BLURB="Free trial keys for Command models"
+      P_KIND="trial"; P_BADGE="trial key"
+      P_NOTE="Free trial API keys: about 20 requests/min and 1,000 API calls/month. Trial keys are for evaluation, not production."
+      P_BASE="https://api.cohere.ai/compatibility/v1"
+      P_KEY_URL="https://dashboard.cohere.com/api-keys"
+      P_DOCS_URL="https://docs.cohere.com/docs/rate-limits"
+      P_ENVS="COHERE_API_KEY"
+      P_KEY_REQUIRED=1
+      P_FILTER="cohere"
+      P_FALLBACK_MODELS='command-a-plus-05-2026
+command-a-03-2025'
+      ;;
+    zai)
+      P_NAME="Z.AI"
+      P_BLURB="Free GLM Flash models"
+      P_KIND="free-models"; P_BADGE="free models"
+      P_NOTE="GLM Flash models are listed as free. Rate limits are not published. Other GLM models are paid."
+      P_BASE="https://api.z.ai/api/paas/v4"
+      P_KEY_URL="https://z.ai/manage-apikey/apikey-list"
+      P_DOCS_URL="https://docs.z.ai/guides/overview/pricing"
+      P_ENVS="ZAI_API_KEY Z_AI_API_KEY"
+      P_KEY_REQUIRED=1
+      P_FILTER="zai"
+      P_FALLBACK_MODELS='glm-4.7-flash
+glm-4.5-flash
+glm-4.6v-flash'
+      ;;
+    nvidia)
+      P_NAME="NVIDIA NIM"
+      P_BLURB="Free API catalog for open models"
+      P_KIND="free-tier"; P_BADGE="free tier"
+      P_NOTE="Free prototyping access through build.nvidia.com. Trial rate limits apply (often about 40 requests/min). Do not send confidential data."
+      P_BASE="https://integrate.api.nvidia.com/v1"
+      P_KEY_URL="https://build.nvidia.com/settings/api-keys"
+      P_DOCS_URL="https://docs.api.nvidia.com/nim/docs/api-quickstart"
+      P_ENVS="NVIDIA_API_KEY NVIDIA_NIM_API_KEY"
+      P_KEY_REQUIRED=1
+      P_FILTER="nvidia"
+      P_FALLBACK_MODELS='nvidia/nemotron-3-ultra-550b-a55b
+z-ai/glm-5.3-flash
+google/gemma-3-12b-it'
+      ;;
+    sambanova)
+      P_NAME="SambaNova Cloud"
+      P_BLURB="Free tier for fast open models"
+      P_KIND="free-tier"; P_BADGE="free tier"
+      P_NOTE="Free tier: about 20 requests/min, 20 requests/day and 200,000 tokens/day per model. Limits are per model."
+      P_BASE="https://api.sambanova.ai/v1"
+      P_KEY_URL="https://cloud.sambanova.ai/apis"
+      P_DOCS_URL="https://docs.sambanova.ai/docs/en/models/rate-limits"
+      P_ENVS="SAMBANOVA_API_KEY"
+      P_KEY_REQUIRED=1
+      P_FILTER="sambanova"
+      P_FALLBACK_MODELS='gpt-oss-120b
+Meta-Llama-3.3-70B-Instruct'
+      ;;
+    cloudflare)
+      P_NAME="Cloudflare Workers AI"
+      P_BLURB="Free daily allowance of 10,000 Neurons"
+      P_KIND="free-tier"; P_BADGE="free tier"
+      P_NOTE="Workers AI free plan: 10,000 Neurons/day. Some models need a paid plan. Needs your Cloudflare account ID and an API token."
+      P_BASE="https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1"
+      P_KEY_URL="https://dash.cloudflare.com/profile/api-tokens"
+      P_DOCS_URL="https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/"
+      P_ENVS="CLOUDFLARE_API_TOKEN CLOUDFLARE_API_KEY"
+      P_KEY_REQUIRED=1
+      P_EXTRA_FIELD="accountId"
+      P_EXTRA_ENV="CLOUDFLARE_ACCOUNT_ID"
+      P_EXTRA_URL="https://dash.cloudflare.com/"
+      P_EXTRA_HINT="Cloudflare account ID (shown on the right side of the dashboard)"
+      P_FILTER="cloudflare"
+      P_FALLBACK_MODELS='@cf/meta/llama-3.1-8b-instruct-fast
+@cf/meta/llama-3.1-8b-instruct'
+      ;;
+    requesty)
+      P_NAME="Requesty"
+      P_BLURB="Free models through one router"
+      P_KIND="free-tier"; P_BADGE="free tier"
+      P_NOTE="Free models cost 0 USD per token. New organizations get about 200 requests/day and 20 requests/min across free models."
+      P_BASE="https://router.requesty.ai/v1"
+      P_KEY_URL="https://app.requesty.ai/api-keys"
+      P_DOCS_URL="https://docs.requesty.ai/features/free-models"
+      P_ENVS="REQUESTY_API_KEY"
+      P_KEY_REQUIRED=1
+      P_FILTER="requesty"
+      P_FALLBACK_MODELS='google/gemma-4-31b-it
+nvidia/nemotron-3-ultra-550b-a55b
+nvidia/nemotron-3.5-lightning-30b-a3b
+nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'
+      ;;
+    typhoon)
+      P_NAME="Typhoon"
+      P_BLURB="Free research API for Typhoon models"
+      P_KIND="free-tier"; P_BADGE="free tier"
+      P_NOTE="Free research showcase API from SCB 10X. All Typhoon models are free during the showcase. Usage data is collected to improve the model."
+      P_BASE="https://api.opentyphoon.ai/v1"
+      P_KEY_URL="https://playground.opentyphoon.ai/"
+      P_DOCS_URL="https://docs.opentyphoon.ai/en/"
+      P_ENVS="TYPHOON_API_KEY"
+      P_KEY_REQUIRED=1
+      P_FILTER="typhoon"
+      P_FALLBACK_MODELS='typhoon-v2.5-30b-a3b-instruct
+typhoon-v2.1-12b-instruct'
+      ;;
+    kilo)
+      P_NAME="Kilo Gateway"
+      P_BLURB="Free models, no account needed"
+      P_KIND="keyless"; P_BADGE="no key"
+      P_NOTE="Free models (IDs ending in :free and kilo-auto/free) work without an account at about 200 requests/hour per IP. Free routes may log prompts."
+      P_BASE="https://ai-gateway.kilo.ai/api/v1"
+      P_KEY_URL="https://app.kilo.ai/"
+      P_DOCS_URL="https://kilo.ai/docs/gateway/authentication"
+      P_ENVS="KILO_API_KEY"
+      P_KEY_REQUIRED=0
+      P_FILTER="kilo"
+      P_FALLBACK_MODELS='kilo-auto/free
+upstage/solar-mini-4-5-free
+prime-intellect/intellect-4:free
+nvidia/nemotron-3-ultra-550b-a55b:free
+google/gemma-4-31b-it:free'
+      ;;
+    ovh)
+      P_NAME="OVHcloud AI Endpoints"
+      P_BLURB="Keyless sandbox for open models"
+      P_KIND="keyless"; P_BADGE="no key"
+      P_NOTE="Anonymous sandbox: about 2 requests/min per IP per model, no key needed. An optional key needs a billed OVHcloud Public Cloud project."
+      P_BASE="https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
+      P_KEY_URL="https://endpoints.ai.cloud.ovh.net/"
+      P_DOCS_URL="https://www.ovhcloud.com/en/public-cloud/ai-endpoints/"
+      P_ENVS="OVH_AI_ENDPOINTS_KEY OVH_AI_ENDPOINTS_ACCESS_TOKEN"
+      P_KEY_REQUIRED=0
+      P_FILTER="ovh"
+      P_FALLBACK_MODELS='Qwen3.8-27B
+Qwen3.6-27B
+Qwen3.5-397B-A17B
+Qwen3.5-9B
+gpt-oss-120b
+DeepSeek-V4.1-Flash-1017
+Mistral-Small-3.2-24B-Instruct-2506'
+      ;;
+    llm7)
+      P_NAME="LLM7.io"
+      P_BLURB="Keyless auto-routed chat models"
+      P_KIND="keyless"; P_BADGE="no key"
+      P_NOTE="Keyless access to the default, fast and pro auto-routers. Rate limits apply. Tools run in text mode on this provider."
+      P_BASE="https://api.llm7.io/v1"
+      P_KEY_URL=""
+      P_DOCS_URL="https://llm7.io/"
+      P_ENVS="LLM7_API_KEY"
+      P_KEY_REQUIRED=0
+      P_NATIVE_TOOLS="no"
+      P_FILTER="llm7"
+      P_FIXED_MODELS='default
+fast
+pro'
+      P_FALLBACK_MODELS='default
+fast
+pro'
+      ;;
+    aihorde)
+      P_NAME="AI Horde"
+      P_BLURB="Community-run free models, anonymous key"
+      P_KIND="keyless"; P_BADGE="no key"
+      P_NOTE="Community-run network. Anonymous access uses the public key 0000000000. Queue times vary and some models are slow."
+      P_BASE="https://oai.aihorde.net/v1"
+      P_KEY_URL="https://aihorde.net/register"
+      P_DOCS_URL="https://aihorde.net/"
+      P_ENVS="AI_HORDE_API_KEY"
+      P_KEY_REQUIRED=0
+      P_ANON_KEY="0000000000"
+      P_FILTER="aihorde"
+      P_FALLBACK_MODELS='Qwen/Qwen3.8-Flash-Next
+koboldcpp/Llama-3.2-3B-Instruct
+koboldcpp/Qwen3-1.7B'
+      ;;
+    ollama)
+      P_NAME="Ollama (local)"
+      P_BLURB="Run free models on this computer"
+      P_KIND="local"; P_BADGE="local"
+      P_NOTE="Local models through Ollama. No key and no cloud. Install Ollama, then pull a model, for example: ollama pull qwen3:8b"
+      P_BASE="http://127.0.0.1:11434/v1"
+      P_KEY_URL=""
+      P_DOCS_URL="https://ollama.com/download"
+      P_ENVS=""
+      P_KEY_REQUIRED=0
+      P_LOCAL=1
+      P_FILTER="local"
+      P_FALLBACK_MODELS=""
+      ;;
+    lmstudio)
+      P_NAME="LM Studio (local)"
+      P_BLURB="Local OpenAI-compatible server"
+      P_KIND="local"; P_BADGE="local"
+      P_NOTE="Local models through LM Studio. Start the local server on port 1234 and load a model. No key needed."
+      P_BASE="http://127.0.0.1:1234/v1"
+      P_KEY_URL=""
+      P_DOCS_URL="https://lmstudio.ai/"
+      P_ENVS=""
+      P_KEY_REQUIRED=0
+      P_LOCAL=1
+      P_FILTER="local"
+      P_FALLBACK_MODELS=""
+      ;;
+    llamacpp)
+      P_NAME="llama.cpp (local)"
+      P_BLURB="Local llama-server endpoint"
+      P_KIND="local"; P_BADGE="local"
+      P_NOTE="Local llama.cpp server. Start llama-server with an OpenAI-compatible endpoint on port 8080. No key needed."
+      P_BASE="http://127.0.0.1:8080/v1"
+      P_KEY_URL=""
+      P_DOCS_URL="https://github.com/ggml-org/llama.cpp"
+      P_ENVS=""
+      P_KEY_REQUIRED=0
+      P_LOCAL=1
+      P_FILTER="local"
+      P_FALLBACK_MODELS=""
+      ;;
+    custom-*)
+      _cp=$(printf '%s' "$CONFIG" | jq -c --arg id "$P_ID" '.customProviders[]? | select(.id == $id)' 2>/dev/null | head -n 1)
+      [ -n "$_cp" ] || return 1
+      P_NAME=$(printf '%s' "$_cp" | jq -r '.name // "Custom endpoint"')
+      P_BLURB="Custom OpenAI-compatible endpoint"
+      P_KIND="custom"; P_BADGE="custom"
+      P_NOTE="Your own OpenAI-compatible endpoint. Tools work if the model supports them."
+      P_BASE=$(printf '%s' "$_cp" | jq -r '.baseUrl // empty')
+      [ -n "$P_BASE" ] || return 1
+      P_KEY_URL=""
+      P_DOCS_URL="$P_BASE"
+      _env_id=$(printf '%s' "$P_ID" | tr '[:lower:]-' '[:upper:]_')
+      P_ENVS="RECEDE_${_env_id}_API_KEY"
+      if printf '%s' "$_cp" | jq -e '.keyRequired == true' >/dev/null 2>&1; then
+        P_KEY_REQUIRED=1
+      else
+        P_KEY_REQUIRED=0
+      fi
+      P_FILTER="custom"
+      P_FALLBACK_MODELS=""
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+get_key() {
+  # Uses loaded provider. Prints key or nothing.
+  for _e in $P_ENVS; do
+    eval "_v=\${$_e:-}"
+    if [ -n "${_v:-}" ]; then
+      printf '%s' "$_v"
+      return 0
+    fi
+  done
+  _v=$(printf '%s' "$CONFIG" | jq -r --arg id "$P_ID" '.keys[$id] // empty' 2>/dev/null)
+  if [ -n "$_v" ]; then
+    printf '%s' "$_v"
+    return 0
+  fi
+  if [ -n "$P_ANON_KEY" ]; then
+    printf '%s' "$P_ANON_KEY"
+    return 0
+  fi
+  return 0
+}
+
+key_source() {
+  # env | config | anonymous | none
+  for _e in $P_ENVS; do
+    eval "_v=\${$_e:-}"
+    if [ -n "${_v:-}" ]; then printf 'env'; return 0; fi
+  done
+  _v=$(printf '%s' "$CONFIG" | jq -r --arg id "$P_ID" '.keys[$id] // empty' 2>/dev/null)
+  if [ -n "$_v" ]; then printf 'config'; return 0; fi
+  if [ -n "$P_ANON_KEY" ]; then printf 'anonymous'; return 0; fi
+  printf 'none'
+}
+
+key_status_label() {
+  if [ "$P_LOCAL" = 1 ]; then
+    printf 'local'
+  elif [ -n "$P_ANON_KEY" ]; then
+    printf 'no key'
+  elif [ "$P_KEY_REQUIRED" = 0 ]; then
+    if [ "$(key_source)" = "none" ]; then printf 'no key'; else printf 'ready'; fi
+  else
+    if [ "$(key_source)" = "none" ]; then printf 'key needed'; else printf 'ready'; fi
+  fi
+}
+
+get_extra() {
+  if [ -z "$P_EXTRA_FIELD" ]; then return 0; fi
+  for _e in $P_EXTRA_ENV; do
+    eval "_v=\${$_e:-}"
+    if [ -n "${_v:-}" ]; then printf '%s' "$_v"; return 0; fi
+  done
+  cfg_get_option "$P_ID" "$P_EXTRA_FIELD"
+}
+
+resolve_base() {
+  RESOLVE_ERR=""
+  _base=$P_BASE
+  if [ -n "$P_EXTRA_FIELD" ]; then
+    _extra=$(get_extra)
+    if [ -z "$_extra" ]; then
+      RESOLVE_ERR="$P_NAME needs $P_EXTRA_HINT. Set $P_EXTRA_ENV or run: recede --login $P_ID"
+      return 1
+    fi
+    _base=$(printf '%s' "$_base" | awk -v id="$_extra" '{ gsub(/\{accountId\}/, id); print }')
+  fi
+  printf '%s' "${_base%/}"
+}
+
+provider_ready() {
+  # Uses loaded provider. Sets READY_ERR.
+  READY_ERR=""
+  if [ "$P_KEY_REQUIRED" = 1 ] && [ -z "$(get_key)" ]; then
+    _first_env=$(printf '%s' "$P_ENVS" | awk '{print $1}')
+    READY_ERR="Missing API key for $P_NAME. Run 'recede --login $P_ID' or set ${_first_env:-the provider key variable}."
+    return 1
+  fi
+  if [ -n "$P_EXTRA_FIELD" ] && [ -z "$(get_extra)" ]; then
+    READY_ERR="$P_NAME needs $P_EXTRA_HINT. Set $P_EXTRA_ENV or run: recede --login $P_ID"
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Model discovery
+# ---------------------------------------------------------------------------
+write_fallback_models() {
+  : > "$MODELS_TSV"
+  _tools="yes"
+  if [ "$P_NATIVE_TOOLS" = "no" ]; then _tools="no"; fi
+  if [ -n "$P_FIXED_MODELS" ]; then
+    printf '%s\n' "$P_FIXED_MODELS" | while IFS= read -r _id; do
+      [ -n "$_id" ] && printf '%s\t-\t%s\t\n' "$_id" "$_tools" >> "$MODELS_TSV"
+    done
+    return 0
+  fi
+  if [ -n "$P_FALLBACK_MODELS" ]; then
+    printf '%s\n' "$P_FALLBACK_MODELS" | while IFS= read -r _id; do
+      [ -n "$_id" ] && printf '%s\t-\t%s\t\n' "$_id" "$_tools" >> "$MODELS_TSV"
+    done
+  fi
+}
+
+prioritize_models() {
+  # $1 = live TSV, output to $MODELS_TSV with fallback models first.
+  _live=$1
+  if [ -z "$P_FALLBACK_MODELS" ]; then
+    cp "$_live" "$MODELS_TSV"
+    return 0
+  fi
+  : > "$MODELS_TSV"
+  : > "$TMPDIR_R/fb_ids"
+  printf '%s\n' "$P_FALLBACK_MODELS" | while IFS= read -r _fid; do
+    [ -z "$_fid" ] && continue
+    printf '%s\n' "$_fid" >> "$TMPDIR_R/fb_ids"
+    grep -F -m1 -- "$_fid$TAB" "$_live" >> "$MODELS_TSV" 2>/dev/null || true
+  done
+  awk -F "$TAB" 'NR==FNR { fb[$1]=1; next } !($1 in fb)' "$TMPDIR_R/fb_ids" "$_live" >> "$MODELS_TSV"
+}
+
+discover_models() {
+  # discover_models PROVIDER_ID [KEY_OVERRIDE]
+  # Sets MODELS_TSV, MODEL_SOURCE, MODEL_WARNING, DISCOVER_ERR, DISCOVER_ERR_STATUS, DISCOVER_AUTH_FAIL.
+  _did=$1
+  _override_set=0
+  _override_key=""
+  if [ $# -ge 2 ]; then _override_set=1; _override_key=$2; fi
+
+  MODEL_SOURCE=""
+  MODEL_WARNING=""
+  DISCOVER_ERR=""
+  DISCOVER_ERR_STATUS=""
+  DISCOVER_AUTH_FAIL=0
+  : > "$MODELS_TSV"
+
+  load_provider "$_did" || { DISCOVER_ERR="Unknown provider: $_did"; return 1; }
+
+  if [ "$_override_set" = 1 ]; then
+    _key=$_override_key
+  else
+    _key=$(get_key)
+  fi
+
+  if [ "$P_KEY_REQUIRED" = 1 ] && [ -z "$_key" ]; then
+    _first_env=$(printf '%s' "$P_ENVS" | awk '{print $1}')
+    DISCOVER_ERR="Missing API key for $P_NAME. Run 'recede --login $P_ID' or set ${_first_env:-the provider key variable}."
+    return 1
+  fi
+
+  _base=$(resolve_base) || { DISCOVER_ERR=$RESOLVE_ERR; return 1; }
+
+  if [ -n "$P_FIXED_MODELS" ]; then
+    write_fallback_models
+    MODEL_SOURCE="fixed"
+    return 0
+  fi
+
+  _url="${_base%/}/models"
+  _raw="$TMPDIR_R/models_raw.json"
+  _curl_err="$TMPDIR_R/models_curl.err"
+  : > "$_raw"
+  : > "$_curl_err"
+
+  set -- -sS --connect-timeout 10 --max-time 25 -A "recede-cli/$RECEDE_VERSION" \
+    -H "Accept: application/json" -o "$_raw" -w '%{http_code}' "$_url"
+  if [ -n "$_key" ]; then
+    set -- "$@" -H "Authorization: Bearer $_key"
+  fi
+  _http=$(curl "$@" 2>"$_curl_err")
+  _curl_rc=$?
+  case "$_http" in ''|*[!0-9]*) _http="000" ;; esac
+  DISCOVER_ERR_STATUS=$_http
+
+  _body_lc=""
+  if [ -s "$_raw" ]; then
+    _body_lc=$(head -c 3000 "$_raw" | tr '[:upper:]' '[:lower:]')
+  fi
+
+  _auth_fail=0
+  case "$_http" in
+    401|403) _auth_fail=1 ;;
+    400)
+      case "$_body_lc" in
+        *"api key"*|*"api_key"*|*"unauthorized"*|*"authentication"*|*"invalid key"*)
+          case "$_body_lc" in
+            *invalid*|*missing*|*"not valid"*|*"pass a valid"*|*incorrect*|*expired*|*unauthorized*|*"no auth"*|*"does not exist"*)
+              _auth_fail=1 ;;
+          esac ;;
+      esac ;;
+  esac
+
+  if [ "$_auth_fail" = 1 ]; then
+    DISCOVER_AUTH_FAIL=1
+    DISCOVER_ERR="The provider rejected the API key (HTTP $_http). Check or replace the key."
+    return 1
+  fi
+
+  if [ "$_curl_rc" = 0 ] && [ "$_http" -ge 200 ] 2>/dev/null && [ "$_http" -lt 300 ] 2>/dev/null; then
+    _sel="true"
+    case "$P_FILTER" in
+      openrouter) _sel='free' ;;
+      kilo) _sel='free and (((.id? // "") | test("^kilo-auto/(efficient|small|frontier)$")) | not)' ;;
+      requesty) _sel='free and (((.api? // "chat") == "chat")) and ((mid | test("embed|rerank|whisper|tts|image|video|audio|moderation"; "i")) | not)' ;;
+      gemini) _sel='(mid | test("gemini|gemma"; "i")) and ((mid | test("flash|hydrogen"; "i")) or (mid | test("gemma"; "i"))) and ((mid | test("embedding|embed|imagen|veo|tts|image|audio|live|robotics|computer-use|deep-research|antigravity"; "i")) | not)' ;;
+      groq) _sel='(mid | test("whisper|tts|guard|embed|rerank|playai|compound|prompt-guard"; "i")) | not' ;;
+      cerebras) _sel='(mid | test("embed|whisper|tts|rerank"; "i")) | not' ;;
+      cohere) _sel='(mid | test("^(command|north|aya)"; "i")) and ((mid | test("embed|rerank"; "i")) | not)' ;;
+      zai) _sel='(mid | test("^glm-.*flash"; "i"))' ;;
+      nvidia) _sel='(mid | test("embed|rerank|retriev|clip|neva|cosmos|molm|riva|whisper|tts|ocr|safety|guard|reward|parse|gliner|bionemo|protein"; "i")) | not' ;;
+      sambanova) _sel='(mid | test("embed|rerank|whisper|tts|guard"; "i")) | not' ;;
+      cloudflare) _sel='(mid | test("embedding|bge-|rerank|whisper|tts|melotts|flux|stable-diffusion|deepgram|aura|dreamshaper|image|nova-3"; "i")) | not' ;;
+      typhoon) _sel='(mid | test("ocr|asr|embed|rerank|tts|whisper"; "i")) | not' ;;
+      ovh) _sel='(mid | test("embed|bge|whisper|tts|guard|solaria|stable-diffusion|image|audio|ocr|rerank|nvr-"; "i")) | not' ;;
+      aihorde) _sel='((((.architecture? // {}) | .modality? // "") | tostring | test("->text$")) and ((mid | test("embed|stable-diffusion|flux|image"; "i")) | not))' ;;
+      local|custom) _sel='(mid | test("embed|rerank|whisper|tts|moderation"; "i")) | not' ;;
+    esac
+    _live="$TMPDIR_R/models_live.tsv"
+    { cat "$JQ_PRELUDE"; printf 'rows(%s)\n' "$_sel"; } > "$TMPDIR_R/filter.jq"
+    jq -r -f "$TMPDIR_R/filter.jq" "$_raw" > "$_live" 2>"$TMPDIR_R/models_jq.err"
+    if [ -s "$_live" ]; then
+      prioritize_models "$_live"
+      MODEL_SOURCE="live"
+      return 0
+    fi
+    if [ -n "$P_FALLBACK_MODELS" ]; then
+      write_fallback_models
+      MODEL_SOURCE="fallback"
+      MODEL_WARNING="The live model list had no free chat models. Using the built-in list."
+      return 0
+    fi
+    if [ "$P_LOCAL" = 1 ]; then
+      DISCOVER_ERR="$P_NAME is running at $_url, but it has no chat models loaded. Load or pull a model first, then retry."
+    else
+      DISCOVER_ERR="$P_NAME returned no free chat models. Try again later or choose another provider."
+    fi
+    return 1
+  fi
+
+  # Network error, unsupported model endpoint, or other HTTP error.
+  if [ -n "$P_FALLBACK_MODELS" ]; then
+    write_fallback_models
+    MODEL_SOURCE="fallback"
+    if [ "$_http" = "000" ]; then
+      MODEL_WARNING="Could not reach $P_NAME. Using the built-in model list."
+    else
+      MODEL_WARNING="Could not fetch the live model list from $P_NAME (HTTP $_http). Using the built-in list."
+    fi
+    return 0
+  fi
+
+  if [ "$P_LOCAL" = 1 ]; then
+    _cerr=$(head -c 200 "$_curl_err" 2>/dev/null | tr '\n' ' ')
+    DISCOVER_ERR="Could not reach $P_NAME at $_url. Start the local server first. ${_cerr}"
+    DISCOVER_ERR="$DISCOVER_ERR Install or docs: $P_DOCS_URL"
+  else
+    _cerr=$(head -c 200 "$_curl_err" 2>/dev/null | tr '\n' ' ')
+    DISCOVER_ERR="Could not fetch models from $P_NAME (HTTP $_http). ${_cerr}"
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Terminal UI
+# ---------------------------------------------------------------------------
+open_browser() {
+  _url=$1
+  [ -z "$_url" ] && return 0
+  [ "$NO_BROWSER" = 1 ] && return 0
+  if command -v xdg-open >/dev/null 2>&1; then
+    ( xdg-open "$_url" >/dev/null 2>&1 & )
+  elif command -v open >/dev/null 2>&1; then
+    ( open "$_url" >/dev/null 2>&1 & )
+  elif command -v wslview >/dev/null 2>&1; then
+    ( wslview "$_url" >/dev/null 2>&1 & )
+  elif command -v gio >/dev/null 2>&1; then
+    ( gio open "$_url" >/dev/null 2>&1 & )
+  fi
+  return 0
+}
+
+print_banner() {
+  printf '\n'
+  if [ "$C_ON" = 1 ]; then
+    printf '  %s %s  %s\n' "$(accent '◢')" "$(gradient_word 'RECEDE')" "$(dim 'free models · one terminal')"
+  else
+    printf '  ◢ RECEDE  free models · one terminal\n'
+  fi
+  printf '  %s\n' "$(dim "$(repeat_char '─' "$(( $(ui_width) - 4 ))")")"
+  printf '\n'
+}
+
+print_chat_header() {
+  _w=$(ui_width)
+  _vw=$((_w - 14))
+  printf '\n  %s %s  %s\n' "$(accent '◢')" "$(gradient_word 'RECEDE')" "$(dim "v$RECEDE_VERSION")"
+  printf '  %s\n' "$(dim "$(repeat_char '─' "$((_w - 4))")")"
+  field provider "$(textc "$(clip "$A_NAME" "$_vw")")"
+  field model "$(accent2 "$(clip "$A_MODEL" "$_vw")")"
+  field workspace "$(dim "$(clip "$WORKDIR" "$_vw")")"
+  field tools "$(dim "$(clip 'read · write · edit · search · shell' "$_vw")")"
+  if [ "$YOLO" = 1 ]; then
+    field approvals "$(amber 'auto (--yolo)')"
+  fi
+  printf '\n  %s\n' "$(dim 'Type a request. Use /help for commands.')"
+  printf '\n'
+}
+
+assistant_header() {
+  printf '\n  %s %s\n' "$(accent '●')" "$(bold 'recede')" >&2
+}
+
+print_error() {
+  _w=$(ui_width)
+  _fw=$((_w - 8))
+  if [ "$_fw" -lt 30 ]; then _fw=30; fi
+  printf '\n  %s %s\n' "$(red '✗')" "$(bold 'error')" >&2
+  printf '%s\n' "$1" | fold -s -w "$_fw" | while IFS= read -r _line; do
+    printf '  %s %s\n' "$(red '│')" "$_line" >&2
+  done
+  printf '\n' >&2
+}
+
+print_note() {
+  _w=$(ui_width)
+  _fw=$((_w - 8))
+  if [ "$_fw" -lt 30 ]; then _fw=30; fi
+  printf '%s\n' "$1" | fold -s -w "$_fw" | while IFS= read -r _line; do
+    printf '  %s %s\n' "$(dim '│')" "$(dim "$_line")" >&2
+  done
+}
+
+wrap_note() {
+  # wrap_note TEXT [INDENT] -> dim text, wrapped to fit the terminal
+  _wi=${2:-2}
+  _w=$(ui_width)
+  _fw=$((_w - _wi))
+  if [ "$_fw" -lt 20 ]; then _fw=20; fi
+  printf '%s\n' "$1" | fold -s -w "$_fw" | sed 's/[[:space:]]*$//' | while IFS= read -r _wl; do
+    printf '%*s%s\n' "$_wi" '' "$(dim "$_wl")"
+  done
+}
+
+print_selection_summary() {
+  _w=$(ui_width)
+  _vw=$((_w - 14))
+  printf '\n  %s %s\n' "$(green '✓')" "$(bold 'Ready')"
+  field provider "$(textc "$(clip "$P_NAME" "$_vw")")"
+  field model "$(accent2 "$(clip "$2" "$_vw")")"
+  field workspace "$(dim "$(clip "$WORKDIR" "$_vw")")"
+  printf '\n'
+}
+
+# --- spinner ---------------------------------------------------------------
+start_spinner() {
+  _msg=$1
+  if [ "$SPIN_ACTIVE" = 1 ]; then stop_spinner; fi
+  rm -f "$SPIN_STOP_FILE" 2>/dev/null || true
+  SPIN_ACTIVE=0
+  SPIN_PID=""
+  if [ -t 2 ] && [ "${TERM:-dumb}" != "dumb" ]; then
+    SPIN_ACTIVE=1
+    (
+      while [ ! -f "$SPIN_STOP_FILE" ]; do
+        for _f in ⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏; do
+          [ -f "$SPIN_STOP_FILE" ] && break
+          if [ "$C_ON" = 1 ]; then
+            printf '\r%s[2K  %s[38;2;255;138;76m%s%s[0m %s[2m%s%s[0m' "$ESC" "$ESC" "$_f" "$ESC" "$ESC" "$_msg" "$ESC" >&2
+          else
+            printf '\r%s[2K  %s %s' "$ESC" "$_f" "$_msg" >&2
+          fi
+          sleep 0.08
+        done
+      done
+      printf '\r%s[2K' "$ESC" >&2
+    ) &
+    SPIN_PID=$!
+  fi
+}
+
+stop_spinner() {
+  if [ "$SPIN_ACTIVE" != 1 ]; then return 0; fi
+  if [ -f "$SPIN_STOP_FILE" ]; then
+    [ -n "$SPIN_PID" ] && wait "$SPIN_PID" 2>/dev/null || true
+  else
+    : > "$SPIN_STOP_FILE" 2>/dev/null || true
+    if [ -n "$SPIN_PID" ]; then
+      kill "$SPIN_PID" 2>/dev/null || true
+      wait "$SPIN_PID" 2>/dev/null || true
+    fi
+    if [ -t 2 ]; then printf '\r%s[2K' "$ESC" >&2; fi
+  fi
+  SPIN_ACTIVE=0
+  SPIN_PID=""
+}
+
+# --- line and secret input -------------------------------------------------
+ask_line() {
+  # ask_line PROMPT ; sets ASK_RESULT
+  printf '%s' "$1" >&2
+  if [ -r /dev/tty ]; then
+    IFS= read -r _line < /dev/tty
+    _rc=$?
+  else
+    IFS= read -r _line
+    _rc=$?
+  fi
+  if [ "$_rc" -ne 0 ]; then
+    printf '\n' >&2
+    return 1
+  fi
+  ASK_RESULT=$(printf '%s' "$_line" | tr -d '\r')
+  return 0
+}
+
+ask_secret() {
+  # ask_secret PROMPT ; sets ASK_RESULT. Hidden input. Ctrl+C is handled by trap.
+  _saved=$(stty -g < /dev/tty 2>/dev/null || true)
+  stty -echo < /dev/tty 2>/dev/null || true
+  printf '%s' "$1" >&2
+  if [ -r /dev/tty ]; then
+    IFS= read -r _line < /dev/tty
+    _rc=$?
+  else
+    IFS= read -r _line
+    _rc=$?
+  fi
+  if [ -n "$_saved" ]; then stty "$_saved" < /dev/tty 2>/dev/null || true; fi
+  printf '\n' >&2
+  if [ "$_rc" -ne 0 ]; then return 1; fi
+  ASK_RESULT=$(printf '%s' "$_line" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  return 0
+}
+
+# --- raw-key menu ----------------------------------------------------------
+read_key() {
+  # Prints UP, DOWN, ENTER, BACKSPACE, CTRLC, ESC, IGNORE, or the typed character.
+  _k=$(dd bs=1 count=1 2>/dev/null < /dev/tty)
+  case "$_k" in
+    ''|"$CR"|"$NL") printf 'ENTER' ;;
+    "$ESC")
+      stty min 0 time 1 < /dev/tty 2>/dev/null || true
+      _k2=$(dd bs=1 count=2 2>/dev/null < /dev/tty)
+      stty min 1 time 0 < /dev/tty 2>/dev/null || true
+      case "$_k2" in
+        '[A'|'OA') printf 'UP' ;;
+        '[B'|'OB') printf 'DOWN' ;;
+        *) printf 'ESC' ;;
+      esac
+      ;;
+    "$(printf '\177')"|"$(printf '\010')") printf 'BACKSPACE' ;;
+    "$(printf '\003')") printf 'CTRLC' ;;
+    [[:print:]]*) printf '%s' "$_k" ;;
+    *) printf 'IGNORE' ;;
+  esac
+}
+
+menu_tag_style() {
+  _t=$1
+  case "$_t" in
+    ready) green "$_t" ;;
+    'key needed') amber "$_t" ;;
+    'no key'|local) accent2 "$_t" ;;
+    custom) violet "$_t" ;;
+    free*) green "$_t" ;;
+    trial*) amber "$_t" ;;
+    *) muted "$_t" ;;
+  esac
+}
+
+select_menu() {
+  # select_menu TITLE SUBTITLE ALLOW_FILTER OPTIONS_FILE
+  # OPTIONS_FILE lines: label|meta|tag|value
+  # Draws on stderr, prints the chosen value on stdout.
+  _m_title=$1
+  _m_sub=$2
+  _m_filter_on=$3
+  _m_opts=$4
+  _m_filtered="$TMPDIR_R/menu_filtered.txt"
+  _m_render="$TMPDIR_R/menu_render.txt"
+  _m_filter=""
+  _m_sel=0
+  _m_count=0
+  _m_lines=0
+  _m_start=0
+  _m_end=0
+
+  if [ ! -s "$_m_opts" ]; then
+    printf '  No options are available.\n' >&2
+    return 1
+  fi
+  if [ ! -r /dev/tty ]; then
+    printf '  This step needs an interactive terminal.\n' >&2
+    return 1
+  fi
+
+  _m_saved=$(stty -g < /dev/tty 2>/dev/null || true)
+  stty raw -echo < /dev/tty 2>/dev/null || true
+
+  _m_draw() {
+    _q=$_m_filter
+    if [ -n "$_q" ]; then
+      awk -F '|' -v q="$_q" 'BEGIN { q=tolower(q) } index(tolower($0), q) > 0' "$_m_opts" > "$_m_filtered"
+    else
+      cp "$_m_opts" "$_m_filtered"
+    fi
+    _m_count=$(wc -l < "$_m_filtered" 2>/dev/null | tr -d ' ')
+    case "$_m_count" in ''|*[!0-9]*) _m_count=0 ;; esac
+    if [ "$_m_count" -eq 0 ]; then
+      _m_sel=0
+    elif [ "$_m_sel" -ge "$_m_count" ]; then
+      _m_sel=$((_m_count - 1))
+    fi
+    _m_start=$((_m_sel - 4))
+    if [ "$_m_start" -lt 0 ]; then _m_start=0; fi
+    _m_end=$((_m_start + 10))
+    if [ "$_m_end" -gt "$_m_count" ]; then _m_end=$_m_count; fi
+
+    _w=$(ui_width)
+    # Label and tag columns shrink with the screen, so a row never wraps.
+    _label_w=$((_w - 38))
+    if [ "$_label_w" -gt 34 ]; then _label_w=34; fi
+    if [ "$_label_w" -lt 10 ]; then _label_w=10; fi
+    {
+      _sub_c=$(clip "$_m_sub" "$((_w - 12 - ${#_m_title}))")
+      printf '\n  %s  %s\n' "$(bold "$_m_title")" "$(dim "· $_sub_c")"
+      if [ "$_m_filter_on" = 1 ]; then
+        if [ -n "$_m_filter" ]; then
+          printf '  %s %s  %s\n' "$(dim 'filter')" "$(accent2 "$_m_filter")" "$(dim "· $_m_count matches")"
+        else
+          printf '  %s %s  %s\n' "$(dim 'filter')" "$(dim 'type to search…')" "$(dim "· $_m_count total")"
+        fi
+      else
+        printf '  %s\n' "$(dim "$_m_count options")"
+      fi
+      printf '\n'
+      if [ "$_m_count" -eq 0 ]; then
+        printf '    %s\n' "$(dim 'No matches. Press backspace to change the filter.')"
+      else
+        _i=$_m_start
+        while [ "$_i" -lt "$_m_end" ]; do
+          _line=$(sed -n "$((_i + 1))p" "$_m_filtered")
+          _label=${_line%%|*}
+          _rest=${_line#*|}
+          _meta=${_rest%%|*}
+          _rest=${_rest#*|}
+          _tag=${_rest%%|*}
+          _label_clip=$(clip "$_label" "$_label_w")
+          _label_pad=$(repeat_char ' ' "$((_label_w - ${#_label_clip}))")
+          if [ -n "$_tag" ]; then
+            _tag_cell=$(menu_tag_style "$(printf '%-13s' "$_tag")")
+            _meta_max=$((_w - _label_w - 22))
+            if [ "$_meta_max" -lt 6 ]; then _meta_max=6; fi
+          else
+            _tag_cell=""
+            _meta_max=$((_w - _label_w - 8))
+            if [ "$_meta_max" -lt 8 ]; then _meta_max=8; fi
+          fi
+          _meta_clip=$(clip "$_meta" "$_meta_max")
+          if [ "$_i" = "$_m_sel" ]; then
+            printf '  %s %s%s' "$(accent '❯')" "$(bold "$_label_clip")" "$_label_pad"
+          else
+            printf '    %s%s' "$_label_clip" "$_label_pad"
+          fi
+          if [ -n "$_tag_cell" ]; then printf '  %s' "$_tag_cell"; fi
+          if [ -n "$_meta_clip" ]; then printf '  %s' "$(dim "$_meta_clip")"; fi
+          printf '\n'
+          _i=$((_i + 1))
+        done
+        if [ "$_m_start" -gt 0 ] || [ "$_m_end" -lt "$_m_count" ]; then
+          printf '    %s\n' "$(dim "… showing $((_m_start + 1))–$_m_end of $_m_count")"
+        fi
+      fi
+      printf '\n'
+      if [ "$_m_filter_on" = 1 ]; then
+        if [ "$_w" -ge 62 ]; then
+          printf '  %s\n' "$(dim '↑↓ move  ·  type to filter  ·  enter select  ·  esc cancel')"
+        else
+          printf '  %s\n' "$(dim '↑↓ move · type · enter · esc')"
+        fi
+      else
+        printf '  %s\n' "$(dim '↑↓ move  ·  enter select  ·  esc cancel')"
+      fi
+    } > "$_m_render"
+
+    if [ "$_m_lines" -gt 0 ]; then
+      printf '%s[%dA\r%s[0J' "$ESC" "$_m_lines" "$ESC" >&2
+    fi
+    cat "$_m_render" >&2
+    _m_lines=$(wc -l < "$_m_render" | tr -d ' ')
+  }
+
+  _m_draw
+  while :; do
+    _key=$(read_key)
+    case "$_key" in
+      UP)
+        if [ "$_m_count" -gt 0 ]; then
+          _m_sel=$((_m_sel - 1))
+          if [ "$_m_sel" -lt 0 ]; then _m_sel=$((_m_count - 1)); fi
+        fi
+        _m_draw
+        ;;
+      DOWN)
+        if [ "$_m_count" -gt 0 ]; then
+          _m_sel=$((_m_sel + 1))
+          if [ "$_m_sel" -ge "$_m_count" ]; then _m_sel=0; fi
+        fi
+        _m_draw
+        ;;
+      ENTER)
+        if [ "$_m_count" -eq 0 ]; then
+          continue
+        fi
+        _line=$(sed -n "$((_m_sel + 1))p" "$_m_filtered")
+        _value=${_line##*|}
+        printf '%s[%dA\r%s[0J' "$ESC" "$_m_lines" "$ESC" >&2
+        stty "$_m_saved" < /dev/tty 2>/dev/null || true
+        printf '%s' "$_value"
+        return 0
+        ;;
+      BACKSPACE)
+        if [ "$_m_filter_on" = 1 ] && [ -n "$_m_filter" ]; then
+          _m_filter=${_m_filter%?}
+          _m_sel=0
+          _m_draw
+        fi
+        ;;
+      CTRLC|ESC)
+        printf '%s[%dA\r%s[0J' "$ESC" "$_m_lines" "$ESC" >&2
+        stty "$_m_saved" < /dev/tty 2>/dev/null || true
+        return 130
+        ;;
+      IGNORE)
+        ;;
+      *)
+        if [ "$_m_filter_on" = 1 ] && [ "${#_m_filter}" -lt 48 ]; then
+          _m_filter="${_m_filter}${_key}"
+          _m_sel=0
+          _m_draw
+        fi
+        ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+init_runtime() {
+  MODELS_TSV="$TMPDIR_R/models.tsv"
+  CONV_FILE="$TMPDIR_R/conversation.json"
+  REQ_FILE="$TMPDIR_R/request.json"
+  RESP_FILE="$TMPDIR_R/response.txt"
+  TOOL_EVENTS_FILE="$TMPDIR_R/tool_events.ndjson"
+  TOOL_FINAL_FILE="$TMPDIR_R/tool_calls.json"
+  TOOL_ITEMS_FILE="$TMPDIR_R/tool_items.ndjson"
+  TOOL_ARGS_FILE="$TMPDIR_R/tool_args.json"
+  TOOL_RESULT_FILE="$TMPDIR_R/tool_result.txt"
+  TOOL_PREVIEW_FILE="$TMPDIR_R/tool_preview.txt"
+  STREAM_ERR_FILE="$TMPDIR_R/stream_error.txt"
+  STREAM_HEADER_DONE="$TMPDIR_R/stream_header_done"
+  RAW_BODY_FILE="$TMPDIR_R/raw_body.bin"
+  HEADERS_FILE="$TMPDIR_R/response_headers.txt"
+  CURL_ERR_FILE="$TMPDIR_R/curl_error.txt"
+  JQ_ERR_FILE="$TMPDIR_R/jq_error.txt"
+  SYS_FILE="$TMPDIR_R/system_prompt.txt"
+  TOOLS_JSON_FILE="$TMPDIR_R/tools.json"
+  JQ_PRELUDE="$TMPDIR_R/models_prelude.jq"
+  SPIN_STOP_FILE="$TMPDIR_R/spinner.stop"
+
+  : > "$CONV_FILE"
+  printf '[]\n' > "$CONV_FILE"
+  : > "$TOOL_FINAL_FILE"
+  printf '[]\n' > "$TOOL_FINAL_FILE"
+  : > "$JQ_PRELUDE"
+
+  cat > "$JQ_PRELUDE" <<'JQEOF'
+def num: if type == "number" then . elif type == "string" then (tonumber? // null) else null end;
+def zero: (type == "number" and . == 0);
+def ip: ((((.pricing? // {}) | (.prompt? // .input? // .promptTextTokens? // .input_price?)) // .input_price?) // null) | num;
+def op: ((((.pricing? // {}) | (.completion? // .output? // .completionTextTokens? // .output_price?)) // .output_price?) // null) | num;
+def rp: (((.pricing? // {}) | .request?) // null) | num;
+def free: ((ip | zero) and (op | zero) and ((rp == null) or (rp | zero)));
+def mid: ((.id? // .name? // "") | tostring | sub("^models/"; ""));
+def fctx:
+  (((.context_length? // .max_context_length? // .max_model_len? // .contextLength?)
+    // (((.context_window? // null) | if type == "object" then .tokens? else . end))
+    // (((.top_provider? // {}) | .context_length?)) // null)) as $c |
+  if ($c | type) == "number" then
+    (if $c >= 1000000 then (((($c / 100000) | floor) / 10) | tostring) + "M"
+     elif $c >= 1000 then (((($c / 1000) | floor) | tostring) + "K")
+     else ($c | tostring) end)
+  else "" end;
+def ftools:
+  if ((.supported_parameters? // null) | type) == "array" then
+    (if (.supported_parameters | index("tools")) != null then "yes" else "no" end)
+  elif ((.tools_calling? // null) | type) == "boolean" then
+    (if .tools_calling then "yes" else "no" end)
+  elif ((((.capabilities? // {}) | .tool_calling?) // null) | type) == "boolean" then
+    (if ((.capabilities? // {}) | .tool_calling) then "yes" else "no" end)
+  else "" end;
+def rows(f):
+  ((.data? // .) | if type == "array" then . else [] end)
+  | map(select(type == "object" and (((.id? // .name? // "") | tostring | length) > 0)))
+  | map(select(f))
+  | map(. as $m | (($m | mid)) as $id | [ $id, ($m | fctx), ($m | ftools), (((.name? // "")) | tostring) ] | map(gsub("[\t\r\n]+"; " ")) | @tsv)
+  | unique | .[];
+JQEOF
+
+  cat > "$TOOLS_JSON_FILE" <<'JSONEOF'
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "read_file",
+      "description": "Read a text file in the workspace. Returns line numbers. Use start_line and end_line for large files.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "File path relative to the workspace root."},
+          "start_line": {"type": "integer", "description": "First line to read (1-based). Optional."},
+          "end_line": {"type": "integer", "description": "Last line to read (inclusive). Optional."}
+        },
+        "required": ["path"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "write_file",
+      "description": "Create a file or replace a file in the workspace with the given content. Needs user approval unless auto-approved.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "File path relative to the workspace root."},
+          "content": {"type": "string", "description": "Complete file content."}
+        },
+        "required": ["path", "content"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "edit_file",
+      "description": "Replace an exact text block in an existing workspace file. old_text must match exactly. Use replace_all to replace every match.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "File path relative to the workspace root."},
+          "old_text": {"type": "string", "description": "Exact text to find."},
+          "new_text": {"type": "string", "description": "Replacement text."},
+          "replace_all": {"type": "boolean", "description": "Replace every match. Default false."}
+        },
+        "required": ["path", "old_text", "new_text"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "list_files",
+      "description": "List files and folders in the workspace as a tree-like path list. Skips .git, node_modules, dist and cache folders.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "Folder relative to the workspace root. Default '.'."},
+          "max_depth": {"type": "integer", "description": "Maximum depth, 1 to 6. Default 3."}
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "search_files",
+      "description": "Search workspace text files with a regular expression. Returns path:line:text. Skips .git, node_modules, dist and cache folders.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {"type": "string", "description": "Regular expression to search for."},
+          "path": {"type": "string", "description": "Folder to search, relative to the workspace root. Default '.'."},
+          "glob": {"type": "string", "description": "Optional file name glob such as *.ts or *.md."}
+        },
+        "required": ["pattern"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "run_command",
+      "description": "Run a non-interactive shell command in the workspace root. Needs user approval unless auto-approved. Returns exit code, stdout and stderr.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {"type": "string", "description": "Shell command to run."},
+          "timeout_seconds": {"type": "integer", "description": "Timeout in seconds, 1 to 600. Default 120."}
+        },
+        "required": ["command"]
+      }
+    }
+  }
+]
+JSONEOF
+}
+
+resolve_ws_path() {
+  # Prints absolute path when it is inside WORKDIR. Returns 1 otherwise.
+  _rp=$1
+  [ -z "$_rp" ] && _rp="."
+  case "$_rp" in
+    /*) _abs=$_rp ;;
+    *) _abs="$WORKDIR/$_rp" ;;
+  esac
+  if command -v realpath >/dev/null 2>&1; then
+    _abs=$(realpath -m -- "$_abs" 2>/dev/null || printf '%s' "$_abs")
+  fi
+  case "$_abs" in
+    "$WORKDIR"|"$WORKDIR"/*) printf '%s' "$_abs"; return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+arg_raw() {
+  # arg_raw KEY ; writes raw string value (no added newline).
+  jq -j --arg k "$1" 'if type == "object" then (.[$k] // "") | if type == "string" then . else tojson end else "" end' "$TOOL_ARGS_FILE" 2>/dev/null
+}
+
+arg_str() {
+  arg_raw "$1" | tr -d '\r'
+}
+
+arg_int() {
+  # arg_int KEY DEFAULT
+  _v=$(jq -r --arg k "$1" 'if type == "object" then (.[$k] // empty) else empty end' "$TOOL_ARGS_FILE" 2>/dev/null | head -n 1)
+  case "$_v" in ''|*[!0-9-]*) printf '%s' "$2" ;; *) printf '%s' "$_v" ;; esac
+}
+
+arg_bool() {
+  _v=$(jq -r --arg k "$1" 'if type == "object" and (.[$k] == true) then "1" else "0" end' "$TOOL_ARGS_FILE" 2>/dev/null | head -n 1)
+  printf '%s' "${_v:-0}"
+}
+
+cap_tool_file() {
+  _f=$1
+  _max=${2:-30000}
+  _sz=$(wc -c < "$_f" 2>/dev/null | tr -d ' ')
+  case "$_sz" in ''|*[!0-9]*) return 0 ;; esac
+  if [ "$_sz" -gt "$_max" ]; then
+    _tmp="$_f.cap"
+    head -c "$_max" "$_f" > "$_tmp"
+    printf '\n[output truncated at %s bytes]\n' "$_max" >> "$_tmp"
+    mv "$_tmp" "$_f"
+  fi
+}
+
+tool_fail() {
+  TOOL_RESULT_OK=0
+  TOOL_RESULT_SUMMARY=$1
+  printf 'Error: %s\n' "$1" > "$TOOL_RESULT_FILE"
+}
+
+tool_preview_add() {
+  # tool_preview_add LABEL FILE MAX_LINES
+  _label=$1; _file=$2; _maxl=$3
+  [ -s "$_file" ] || return 0
+  _n=$(wc -l < "$_file" 2>/dev/null | tr -d ' ')
+  case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+  {
+    head -n "$_maxl" "$_file" | while IFS= read -r _pline; do
+      printf '%s\n' "$_pline"
+    done
+    if [ "$_n" -gt "$_maxl" ]; then
+      printf '… %s more lines\n' "$((_n - _maxl))"
+    fi
+  } >> "$TOOL_PREVIEW_FILE"
+}
+
+approve_action() {
+  # approve_action TITLE PREVIEW_FILE
+  if [ "$YOLO" = 1 ] || [ "$ALWAYS_ALLOW" = 1 ]; then return 0; fi
+  if [ "$INTERACTIVE" != 1 ]; then
+    return 1
+  fi
+  _w=$(ui_width)
+  _rule=$(repeat_char '─' "$((_w - 8))")
+  printf '\n  %s %s %s\n' "$(amber '╭─')" "$(bold "$1")" "$(amber "$_rule")" >&2
+  _preview=$2
+  if [ -s "$_preview" ]; then
+    while IFS= read -r _pl; do
+      _plc=$(clip "$_pl" "$((_w - 8))")
+      case "$_pl" in
+        '+'*) printf '  %s %s\n' "$(amber '│')" "$(green "$_plc")" >&2 ;;
+        '-'*) printf '  %s %s\n' "$(amber '│')" "$(red "$_plc")" >&2 ;;
+        *) printf '  %s %s\n' "$(amber '│')" "$_plc" >&2 ;;
+      esac
+    done < "$_preview"
+  fi
+  printf '  %s %s %s\n' "$(amber '╰─')" "$(amber "$_rule")" "" >&2
+  while :; do
+    if ! ask_line "  $(amber 'Allow?') $(dim '[y] once · [n] no · [a] always') $(accent '›') "; then
+      return 1
+    fi
+    case "$ASK_RESULT" in
+      y|Y|yes|YES) return 0 ;;
+      a|A|always|ALWAYS) ALWAYS_ALLOW=1; return 0 ;;
+      n|N|no|NO|'') return 1 ;;
+      *) printf '  %s\n' "$(dim 'Please answer y, n or a.')" >&2 ;;
+    esac
+  done
+}
+
+run_tool_call() {
+  # run_tool_call NAME TOOL_CALL_JSON_STRING ; result in TOOL_RESULT_FILE
+  _rt_name=$1
+  _rt_tc=$2
+  TOOL_RESULT_OK=1
+  TOOL_RESULT_SUMMARY=""
+  : > "$TOOL_RESULT_FILE"
+  : > "$TOOL_PREVIEW_FILE"
+
+  printf '%s' "$_rt_tc" | jq -j '(.arguments // "{}") | if type == "string" then . else tojson end' > "$TOOL_ARGS_FILE" 2>/dev/null
+  if [ ! -s "$TOOL_ARGS_FILE" ]; then printf '{}' > "$TOOL_ARGS_FILE"; fi
+
+  _rt_summary=$(tool_call_summary "$_rt_name")
+  tool_status_start "$_rt_name" "$_rt_summary"
+
+  if ! jq -e 'type == "object"' "$TOOL_ARGS_FILE" >/dev/null 2>&1; then
+    tool_fail "invalid arguments for $_rt_name (not a JSON object)"
+  else
+    case "$_rt_name" in
+      read_file) tool_read_file ;;
+      write_file) tool_write_file ;;
+      edit_file) tool_edit_file ;;
+      list_files) tool_list_files ;;
+      search_files) tool_search_files ;;
+      run_command) tool_run_command ;;
+      invalid_tool_call) tool_fail 'The tool call was not valid JSON. Use: <tool_call>{"name":"read_file","arguments":{"path":"README.md"}}</tool_call>' ;;
+      *) tool_fail "unknown tool: $_rt_name" ;;
+    esac
+  fi
+
+  cap_tool_file "$TOOL_RESULT_FILE" 30000
+  tool_status_done "$_rt_name" "$TOOL_RESULT_SUMMARY" "$TOOL_RESULT_OK"
+  if [ -s "$TOOL_PREVIEW_FILE" ]; then
+    _w=$(ui_width)
+    while IFS= read -r _pl; do
+      printf '    %s %s\n' "$(dim '│')" "$(dim "$(clip "$_pl" "$((_w - 8))")")" >&2
+    done < "$TOOL_PREVIEW_FILE"
+  fi
+}
+
+tool_call_summary() {
+  case "$1" in
+    read_file|write_file|edit_file)
+      _p=$(arg_str path); [ -z "$_p" ] && _p="?"
+      printf '%s' "$_p" ;;
+    list_files)
+      _p=$(arg_str path); [ -z "$_p" ] && _p="."
+      printf '%s' "$_p" ;;
+    search_files)
+      _p=$(arg_str pattern); _d=$(arg_str path); [ -z "$_d" ] && _d="."
+      printf '%s  %s' "$_p" "$_d" ;;
+    run_command)
+      _c=$(arg_str command | tr '\n' ' ')
+      printf '%s' "$_c" ;;
+    *) printf '' ;;
+  esac
+}
+
+tool_status_start() {
+  _name=$1; _sum=$(clip "$2" 64)
+  printf '\n  %s %s' "$(amber '⚙')" "$(bold "$_name")" >&2
+  if [ -n "$_sum" ]; then printf '  %s' "$(dim "$_sum")" >&2; fi
+  printf '\n' >&2
+}
+
+tool_status_done() {
+  _name=$1; _sum=$2; _ok=$3
+  if [ "$_ok" = 1 ]; then _icon=$(green '✓'); else _icon=$(red '✗'); fi
+  _w=$(ui_width)
+  _sum=$(clip "$_sum" "$((_w - 24))")
+  if [ -t 2 ]; then
+    printf '\r%s[2K  %s %s' "$ESC" "$_icon" "$(bold "$_name")" >&2
+  else
+    printf '  %s %s' "$_icon" "$(bold "$_name")" >&2
+  fi
+  if [ -n "$_sum" ]; then printf '  %s' "$(dim "$_sum")" >&2; fi
+  printf '\n' >&2
+}
+
+tool_read_file() {
+  _path=$(arg_str path)
+  if [ -z "$_path" ]; then tool_fail "read_file needs a path"; return; fi
+  _abs=$(resolve_ws_path "$_path") || { tool_fail "path is outside the workspace: $_path"; return; }
+  if [ ! -f "$_abs" ]; then tool_fail "file not found: $_path"; return; fi
+  if [ ! -r "$_abs" ]; then tool_fail "file is not readable: $_path"; return; fi
+  _start=$(arg_int start_line 1)
+  _end=$(arg_int end_line 0)
+  [ "$_start" -lt 1 ] 2>/dev/null && _start=1
+  if [ "$_end" -le 0 ] 2>/dev/null; then _end=$((_start + 399)); fi
+  if [ "$_end" -lt "$_start" ]; then _end=$((_start + 399)); fi
+  if [ $((_end - _start)) -gt 600 ]; then _end=$((_start + 600)); fi
+  _total=$(awk 'END { print NR }' "$_abs" 2>/dev/null)
+  if [ "$_total" = 0 ]; then
+    printf '(empty file: %s)\n' "$_path" > "$TOOL_RESULT_FILE"
+    TOOL_RESULT_SUMMARY="$_path · empty"
+    return
+  fi
+  if [ "$_start" -gt "$_total" ]; then
+    tool_fail "start_line $_start is past the end of $_path ($_total lines)"
+    return
+  fi
+  awk -v s="$_start" -v e="$_end" 'NR >= s && NR <= e { printf "%6d\t%s\n", NR, $0 }' "$_abs" > "$TOOL_RESULT_FILE"
+  _shown_end=$_end
+  if [ "$_shown_end" -gt "$_total" ]; then _shown_end=$_total; fi
+  { sed -n '1,10p' "$TOOL_RESULT_FILE"; if [ "$_total" -gt 10 ]; then printf '…\n'; fi; } > "$TOOL_PREVIEW_FILE"
+  if [ "$_shown_end" -lt "$_total" ]; then
+    printf '\n[showing lines %s-%s of %s. Use start_line and end_line to read more.]\n' "$_start" "$_shown_end" "$_total" >> "$TOOL_RESULT_FILE"
+    TOOL_RESULT_SUMMARY="$_path · lines $_start-$_shown_end of $_total"
+  else
+    TOOL_RESULT_SUMMARY="$_path · lines $_start-$_shown_end of $_total"
+  fi
+}
+
+tool_write_file() {
+  _path=$(arg_str path)
+  if [ -z "$_path" ]; then tool_fail "write_file needs a path"; return; fi
+  _abs=$(resolve_ws_path "$_path") || { tool_fail "path is outside the workspace: $_path"; return; }
+  if [ -d "$_abs" ]; then tool_fail "path is a directory: $_path"; return; fi
+  _content_tmp="$TMPDIR_R/write_content.txt"
+  arg_raw content > "$_content_tmp"
+  _lines=$(awk 'END { print NR }' "$_content_tmp" 2>/dev/null)
+  case "$_lines" in ''|*[!0-9]*) _lines=0 ;; esac
+  _preview="$TMPDIR_R/approval_preview.txt"
+  : > "$_preview"
+  awk 'NR <= 12 { print "+ " $0 }' "$_content_tmp" > "$_preview"
+  if [ "$_lines" -gt 12 ]; then printf '… %s more lines\n' "$((_lines - 12))" >> "$_preview"; fi
+  _title="write_file · $_path"
+  if [ -e "$_abs" ]; then _title="write_file · $_path (overwrites existing file)"; fi
+  if ! approve_action "$_title" "$_preview"; then
+    if [ "$INTERRUPTED" = 1 ]; then
+      printf 'Interrupted by user. File was not changed.\n' > "$TOOL_RESULT_FILE"
+      TOOL_RESULT_SUMMARY="$_path · interrupted"
+    elif [ "$INTERACTIVE" != 1 ] && [ "$YOLO" != 1 ] && [ "$ALWAYS_ALLOW" != 1 ]; then
+      printf 'Blocked: write_file needs approval. Re-run with --yolo to allow writes in non-interactive mode.\n' > "$TOOL_RESULT_FILE"
+      TOOL_RESULT_SUMMARY="$_path · blocked (needs approval)"
+    else
+      printf 'Denied by user. File was not changed.\n' > "$TOOL_RESULT_FILE"
+      TOOL_RESULT_SUMMARY="$_path · denied"
+    fi
+    TOOL_RESULT_OK=0
+    return
+  fi
+  mkdir -p "$(dirname -- "$_abs")" 2>/dev/null || { tool_fail "could not create parent folder for $_path"; return; }
+  if ! cat "$_content_tmp" > "$_abs" 2>"$TMPDIR_R/write.err"; then
+    tool_fail "could not write $_path: $(head -c 200 "$TMPDIR_R/write.err" | tr '\n' ' ')"
+    return
+  fi
+  _bytes=$(wc -c < "$_abs" | tr -d ' ')
+  printf 'Wrote %s bytes (%s lines) to %s.\n' "$_bytes" "$_lines" "$_path" > "$TOOL_RESULT_FILE"
+  TOOL_RESULT_SUMMARY="$_path · $_lines lines"
+}
+
+tool_edit_file() {
+  _path=$(arg_str path)
+  if [ -z "$_path" ]; then tool_fail "edit_file needs a path"; return; fi
+  _abs=$(resolve_ws_path "$_path") || { tool_fail "path is outside the workspace: $_path"; return; }
+  if [ ! -f "$_abs" ]; then tool_fail "file not found: $_path (use write_file to create a new file)"; return; fi
+  _oldf="$TMPDIR_R/edit_old.txt"; _newf="$TMPDIR_R/edit_new.txt"
+  arg_raw old_text > "$_oldf"
+  arg_raw new_text > "$_newf"
+  _all=$(arg_bool replace_all)
+  if [ ! -s "$_oldf" ]; then tool_fail "old_text is empty"; return; fi
+  _count=$(jq -nr --rawfile c "$_abs" --rawfile old "$_oldf" '$c | split($old) | length - 1' 2>/dev/null)
+  case "$_count" in ''|*[!0-9]*) tool_fail "could not read $_path for editing"; return ;; esac
+  if [ "$_count" = 0 ]; then tool_fail "old_text was not found in $_path. Read the file and copy the exact text."; return; fi
+  if [ "$_count" -gt 1 ] && [ "$_all" != 1 ]; then
+    tool_fail "old_text appears $_count times in $_path. Add more context or set replace_all to true."
+    return
+  fi
+  _preview="$TMPDIR_R/approval_preview.txt"
+  : > "$_preview"
+  awk 'NR <= 8 { print "- " $0 }' "$_oldf" >> "$_preview"
+  _ol=$(awk 'END { print NR }' "$_oldf"); _nl=$(awk 'END { print NR }' "$_newf")
+  if [ "$_ol" -gt 8 ]; then printf '… %s more removed lines\n' "$((_ol - 8))" >> "$_preview"; fi
+  awk 'NR <= 8 { print "+ " $0 }' "$_newf" >> "$_preview"
+  if [ "$_nl" -gt 8 ]; then printf '… %s more added lines\n' "$((_nl - 8))" >> "$_preview"; fi
+  if ! approve_action "edit_file · $_path" "$_preview"; then
+    if [ "$INTERRUPTED" = 1 ]; then
+      printf 'Interrupted by user. File was not changed.\n' > "$TOOL_RESULT_FILE"
+      TOOL_RESULT_SUMMARY="$_path · interrupted"
+    elif [ "$INTERACTIVE" != 1 ] && [ "$YOLO" != 1 ] && [ "$ALWAYS_ALLOW" != 1 ]; then
+      printf 'Blocked: edit_file needs approval. Re-run with --yolo to allow edits in non-interactive mode.\n' > "$TOOL_RESULT_FILE"
+      TOOL_RESULT_SUMMARY="$_path · blocked (needs approval)"
+    else
+      printf 'Denied by user. File was not changed.\n' > "$TOOL_RESULT_FILE"
+      TOOL_RESULT_SUMMARY="$_path · denied"
+    fi
+    TOOL_RESULT_OK=0
+    return
+  fi
+  _out="$TMPDIR_R/edit_out.txt"
+  if ! jq -j -n --rawfile c "$_abs" --rawfile old "$_oldf" --rawfile new "$_newf" --argjson all "$([ "$_all" = 1 ] && printf 'true' || printf 'false')" '
+      if $all then $c | split($old) | join($new)
+      else ($c | split($old)) as $p | $p[0] + $new + ($p[1:] | join($old)) end
+    ' > "$_out" 2>"$TMPDIR_R/edit.err"; then
+    tool_fail "edit failed: $(head -c 200 "$TMPDIR_R/edit.err" | tr '\n' ' ')"
+    return
+  fi
+  if ! cat "$_out" > "$_abs" 2>"$TMPDIR_R/edit_write.err"; then
+    tool_fail "could not write $_path: $(head -c 200 "$TMPDIR_R/edit_write.err" | tr '\n' ' ')"
+    return
+  fi
+  _replaced=$_count
+  printf 'Edited %s. Replaced %s occurrence(s).\n' "$_path" "$_replaced" > "$TOOL_RESULT_FILE"
+  TOOL_RESULT_SUMMARY="$_path · replaced $_replaced"
+}
+
+tool_list_files() {
+  _path=$(arg_str path); [ -z "$_path" ] && _path="."
+  _abs=$(resolve_ws_path "$_path") || { tool_fail "path is outside the workspace: $_path"; return; }
+  if [ ! -d "$_abs" ]; then tool_fail "folder not found: $_path"; return; fi
+  _depth=$(arg_int max_depth 3)
+  if [ "$_depth" -lt 1 ] 2>/dev/null; then _depth=1; fi
+  if [ "$_depth" -gt 6 ] 2>/dev/null; then _depth=6; fi
+  _raw="$TMPDIR_R/list_raw.txt"
+  ( cd "$_abs" 2>/dev/null && find . -maxdepth "$_depth" \( -name .git -o -name node_modules -o -name dist -o -name .next -o -name .venv -o -name __pycache__ -o -name .freebuff -o -name coverage \) -prune -o -print ) 2>"$TMPDIR_R/list.err" | LC_ALL=C sort > "$_raw"
+  _count=$(wc -l < "$_raw" | tr -d ' ')
+  case "$_count" in ''|*[!0-9]*) _count=0 ;; esac
+  if [ "$_count" -eq 0 ]; then tool_fail "could not list $_path"; return; fi
+  head -n 250 "$_raw" > "$TOOL_RESULT_FILE"
+  if [ "$_count" -gt 250 ]; then printf '\n… %s more entries. Use a subfolder or a smaller max_depth.\n' "$((_count - 250))" >> "$TOOL_RESULT_FILE"; fi
+  _rel=$(printf '%s' "$_abs" | sed "s|^$WORKDIR/||")
+  [ -z "$_rel" ] && _rel="."
+  TOOL_RESULT_SUMMARY="$_rel · $((_count - 1)) entries"
+}
+
+tool_search_files() {
+  _pat=$(arg_raw pattern)
+  if [ -z "$_pat" ]; then tool_fail "search_files needs a pattern"; return; fi
+  _path=$(arg_str path); [ -z "$_path" ] && _path="."
+  _abs=$(resolve_ws_path "$_path") || { tool_fail "path is outside the workspace: $_path"; return; }
+  if [ ! -d "$_abs" ]; then tool_fail "folder not found: $_path"; return; fi
+  _glob=$(arg_str glob)
+  _raw="$TMPDIR_R/search_raw.txt"; _errf="$TMPDIR_R/search.err"
+  set -- -RInE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=.next --exclude-dir=.venv --exclude-dir=__pycache__ --exclude-dir=.freebuff --exclude-dir=coverage
+  if [ -n "$_glob" ]; then set -- "$@" --include="$_glob"; fi
+  set -- "$@" -- "$_pat" "$_abs"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 25 grep "$@" > "$_raw" 2>"$_errf"
+  else
+    grep "$@" > "$_raw" 2>"$_errf"
+  fi
+  _grc=$?
+  if [ "$_grc" -eq 1 ]; then
+    printf 'No matches for pattern: %s\n' "$_pat" > "$TOOL_RESULT_FILE"
+    TOOL_RESULT_SUMMARY="no matches"
+    return
+  fi
+  if [ "$_grc" -ne 0 ] && [ ! -s "$_raw" ]; then
+    tool_fail "search failed: $(head -c 240 "$_errf" | tr '\n' ' ')"
+    return
+  fi
+  _n=$(wc -l < "$_raw" | tr -d ' ')
+  case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+  awk -v prefix="$WORKDIR/" 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1); next } { print }' "$_raw" | head -n 120 > "$TOOL_RESULT_FILE"
+  if [ "$_n" -gt 120 ]; then printf '\n… %s more matches (showing first 120). Narrow the pattern or path.\n' "$((_n - 120))" >> "$TOOL_RESULT_FILE"; fi
+  TOOL_RESULT_SUMMARY="pattern · $_n matches"
+}
+
+tool_run_command() {
+  _cmd=$(arg_raw command)
+  if [ -z "$_cmd" ]; then tool_fail "run_command needs a command"; return; fi
+  _timeout=$(arg_int timeout_seconds 120)
+  if [ "$_timeout" -lt 1 ] 2>/dev/null; then _timeout=1; fi
+  if [ "$_timeout" -gt 600 ] 2>/dev/null; then _timeout=600; fi
+  _preview="$TMPDIR_R/approval_preview.txt"
+  printf '%s\n' "$_cmd" | awk '{ print "$ " $0 }' > "$_preview"
+  if ! approve_action "run_command" "$_preview"; then
+    if [ "$INTERRUPTED" = 1 ]; then
+      printf 'Interrupted by user. Command was not run.\n' > "$TOOL_RESULT_FILE"
+      TOOL_RESULT_SUMMARY="interrupted"
+    elif [ "$INTERACTIVE" != 1 ] && [ "$YOLO" != 1 ] && [ "$ALWAYS_ALLOW" != 1 ]; then
+      printf 'Blocked: run_command needs approval. Re-run with --yolo to allow commands in non-interactive mode.\n' > "$TOOL_RESULT_FILE"
+      TOOL_RESULT_SUMMARY="blocked (needs approval)"
+    else
+      printf 'Denied by user. Command was not run.\n' > "$TOOL_RESULT_FILE"
+      TOOL_RESULT_SUMMARY="denied"
+    fi
+    TOOL_RESULT_OK=0
+    return
+  fi
+  _out="$TMPDIR_R/cmd_stdout.txt"; _err="$TMPDIR_R/cmd_stderr.txt"
+  : > "$_out"; : > "$_err"
+  ( cd "$WORKDIR" && if command -v timeout >/dev/null 2>&1; then timeout "${_timeout}s" sh -c "$_cmd" </dev/null >"$_out" 2>"$_err"; else sh -c "$_cmd" </dev/null >"$_out" 2>"$_err"; fi )
+  _rc=$?
+  _cmd_preview=$(printf '%s' "$_cmd" | tr '\n' ' ')
+  {
+    printf 'exit_code: %s\n' "$_rc"
+    if [ "$_rc" -eq 124 ]; then printf 'timed_out_after_seconds: %s\n' "$_timeout"; fi
+    if [ -s "$_out" ]; then
+      printf '\nstdout:\n'
+      head -c 20000 "$_out"
+      _osz=$(wc -c < "$_out" | tr -d ' ')
+      if [ "$_osz" -gt 20000 ]; then printf '\n[stdout truncated]\n'; fi
+    fi
+    if [ -s "$_err" ]; then
+      printf '\nstderr:\n'
+      head -c 10000 "$_err"
+      _esz=$(wc -c < "$_err" | tr -d ' ')
+      if [ "$_esz" -gt 10000 ]; then printf '\n[stderr truncated]\n'; fi
+    fi
+    if [ ! -s "$_out" ] && [ ! -s "$_err" ]; then printf '\n(no output)\n'; fi
+  } > "$TOOL_RESULT_FILE"
+
+  _pmax=8
+  if [ "$VERBOSE" = 1 ]; then _pmax=30; fi
+  head -n "$_pmax" "$_out" > "$TOOL_PREVIEW_FILE"
+  if [ -s "$_err" ]; then
+    if [ -s "$TOOL_PREVIEW_FILE" ]; then printf '\n[stderr]\n' >> "$TOOL_PREVIEW_FILE"; fi
+    head -n "$_pmax" "$_err" >> "$TOOL_PREVIEW_FILE"
+  fi
+  if [ "$_rc" -eq 0 ]; then
+    TOOL_RESULT_SUMMARY="exit 0 · $(clip "$_cmd_preview" 42)"
+  else
+    TOOL_RESULT_OK=0
+    if [ "$_rc" -eq 124 ]; then
+      TOOL_RESULT_SUMMARY="timed out after ${_timeout}s"
+    else
+      TOOL_RESULT_SUMMARY="exit $_rc · $(clip "$_cmd_preview" 42)"
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# API client (OpenAI-compatible chat completions, streaming SSE)
+# ---------------------------------------------------------------------------
+b64d() {
+  if printf '' | base64 -d >/dev/null 2>&1; then
+    base64 -d
+  else
+    base64 -D
+  fi
+}
+
+api_error_from_http() {
+  # api_error_from_http STATUS RAW_FILE
+  _st=$1
+  _rawf=$2
+  API_ERR_STATUS=$_st
+  API_ERR_RAW=""
+  if [ -s "$_rawf" ]; then
+    API_ERR_RAW=$(head -c 4000 "$_rawf" 2>/dev/null)
+  fi
+  _err=$(jq -r '
+    if type == "object" then
+      ((.error? // .message? // .detail? // .) |
+        if type == "object" then (.message? // tojson) elif type == "string" then . else tojson end)
+    elif type == "string" then . else tojson end
+  ' "$_rawf" 2>/dev/null | head -c 700 | tr '\n' ' ')
+  if [ -z "$_err" ]; then
+    _err=$(head -c 400 "$_rawf" 2>/dev/null | tr '\n' ' ')
+  fi
+  if [ -z "$_err" ] && [ -s "$CURL_ERR_FILE" ]; then
+    _err=$(head -c 300 "$CURL_ERR_FILE" 2>/dev/null | tr '\n' ' ')
+  fi
+  _lc=$(printf '%s' "$_err" | tr '[:upper:]' '[:lower:]')
+  case "$_st" in
+    000)
+      API_ERR_MESSAGE="Could not reach the provider. Check your network connection. $_err"
+      ;;
+    401|403)
+      API_ERR_MESSAGE="Authentication failed (HTTP $_st). Check your API key with /login or: recede --login $A_PROVIDER. $_err"
+      ;;
+    400)
+      case "$_lc" in
+        *"api key"*|*"api_key"*|*unauthorized*|*authentication*|*"invalid key"*)
+          API_ERR_MESSAGE="Authentication failed (HTTP 400). Check your API key with /login or: recede --login $A_PROVIDER. $_err" ;;
+        *context*length*|*too*long*|*maximum*context*)
+          API_ERR_MESSAGE="The conversation is too long for this model (HTTP 400). Use /clear to start a new chat or choose a larger model. $_err" ;;
+        *)
+          API_ERR_MESSAGE="The provider rejected the request (HTTP 400). $_err" ;;
+      esac
+      ;;
+    402)
+      API_ERR_MESSAGE="This request needs credits or a paid plan (HTTP 402). Choose a free model with /model. $_err"
+      ;;
+    404)
+      API_ERR_MESSAGE="Model or endpoint not found (HTTP 404). Use /model to choose another model. $_err"
+      ;;
+    429)
+      API_ERR_MESSAGE="Rate limit reached (HTTP 429). Wait a moment, or switch model/provider with /model or /provider. $_err"
+      ;;
+    5*)
+      API_ERR_MESSAGE="The provider had a server error (HTTP $_st). Try again or switch model. $_err"
+      ;;
+    *)
+      API_ERR_MESSAGE="Request failed (HTTP $_st). $_err"
+      ;;
+  esac
+}
+
+ensure_sse_jq() {
+  SSE_JQ_FILE="$TMPDIR_R/sse.jq"
+  cat > "$SSE_JQ_FILE" <<'JQEOF'
+if (type != "object") then empty
+elif (.error? != null) then
+  "ERR:" + (((.error.message? // .error // "stream error") | if type == "string" then . else tojson end) | @base64)
+elif ((.choices? | type) == "array" and (.choices | length) > 0) then
+  .choices[0] as $ch |
+  (($ch.delta? // $ch.message? // {}) | if type == "object" then . else {} end) as $d |
+  ($d.content? // "") as $rawc |
+  (if ($rawc | type) == "string" then $rawc
+   elif ($rawc | type) == "array" then ([$rawc[]? | if type == "object" then (.text? // "") elif type == "string" then . else "" end] | join(""))
+   else "" end) as $ct |
+  (if ($ct | length) > 0 then "TEXT:" + ($ct | @base64) else empty end),
+  (if (($d.tool_calls? // null) | type) == "array" then "TC:" + ($d.tool_calls | tojson) else empty end),
+  (if ($ch.finish_reason? // null) != null then "FINISH:" + ($ch.finish_reason | tostring) else empty end)
+else empty end
+JQEOF
+}
+
+api_chat() {
+  # api_chat native|buffer
+  # Streams text to stdout in native mode. Always fills RESP_FILE and TOOL_FINAL_FILE.
+  _mode=$1
+  : > "$RESP_FILE"
+  : > "$TOOL_EVENTS_FILE"
+  printf '[]\n' > "$TOOL_FINAL_FILE"
+  : > "$STREAM_ERR_FILE"
+  : > "$RAW_BODY_FILE"
+  : > "$HEADERS_FILE"
+  : > "$CURL_ERR_FILE"
+  : > "$JQ_ERR_FILE"
+  rm -f "$STREAM_HEADER_DONE" 2>/dev/null || true
+  rm -f "$SPIN_STOP_FILE" 2>/dev/null || true
+  API_ERR_MESSAGE=""
+  API_ERR_STATUS=""
+  API_ERR_RAW=""
+  ensure_sse_jq
+
+  start_spinner "Thinking…"
+
+  set -- -sS -N --connect-timeout 20 --max-time 600 \
+    -D "$HEADERS_FILE" \
+    -H "Content-Type: application/json" \
+    -H "Accept: text/event-stream, application/json" \
+    -H "User-Agent: recede-cli/$RECEDE_VERSION" \
+    -X POST --data-binary @"$REQ_FILE"
+  if [ -n "$A_KEY" ]; then
+    set -- "$@" -H "Authorization: Bearer $A_KEY"
+  fi
+  if [ "$A_PROVIDER" = "openrouter" ]; then
+    set -- "$@" -H "X-Title: Recede CLI"
+  fi
+
+  curl "$@" "$CHAT_URL" 2>"$CURL_ERR_FILE" \
+    | tee "$RAW_BODY_FILE" \
+    | tr -d '\r' \
+    | sed -n 's/^data:[[:space:]]*//p' \
+    | grep -v '^\[DONE\][[:space:]]*$' \
+    | jq -r --unbuffered -f "$SSE_JQ_FILE" 2>"$JQ_ERR_FILE" \
+    | while IFS= read -r _ev; do
+        case "$_ev" in
+          TEXT:*)
+            _b=${_ev#TEXT:}
+            if [ "$_mode" = "native" ]; then
+              if [ ! -f "$STREAM_HEADER_DONE" ]; then
+                : > "$SPIN_STOP_FILE"
+                sleep 0.1
+                assistant_header
+                : > "$STREAM_HEADER_DONE"
+              fi
+              printf '%s' "$_b" | b64d | tee -a "$RESP_FILE"
+            else
+              printf '%s' "$_b" | b64d >> "$RESP_FILE"
+            fi
+            ;;
+          TC:*)
+            printf '%s\n' "${_ev#TC:}" >> "$TOOL_EVENTS_FILE"
+            ;;
+          ERR:*)
+            printf '%s' "${_ev#ERR:}" | b64d > "$STREAM_ERR_FILE"
+            ;;
+          FINISH:*)
+            ;;
+        esac
+      done
+
+  stop_spinner
+
+  _status=$(awk 'toupper($1) ~ /^HTTP/ { code=$2 } END { if (code != "") print code }' "$HEADERS_FILE" 2>/dev/null)
+  case "$_status" in ''|*[!0-9]*) _status="000" ;; esac
+
+  if [ "$_status" -lt 200 ] 2>/dev/null || [ "$_status" -ge 300 ] 2>/dev/null; then
+    api_error_from_http "$_status" "$RAW_BODY_FILE"
+    return 1
+  fi
+
+  if [ -s "$STREAM_ERR_FILE" ]; then
+    API_ERR_STATUS="$_status"
+    API_ERR_MESSAGE="Stream error from provider: $(head -c 500 "$STREAM_ERR_FILE" | tr '\n' ' ')"
+    return 1
+  fi
+
+  # Some providers ignore stream=true and return one JSON object.
+  if [ ! -s "$RESP_FILE" ] && [ ! -s "$TOOL_EVENTS_FILE" ]; then
+    if jq -e '.choices[0].message' "$RAW_BODY_FILE" >/dev/null 2>&1; then
+      jq -j '.choices[0].message.content // "" | if type == "string" then . elif type == "array" then ([.[]? | if type == "object" then (.text? // "") elif type == "string" then . else "" end] | join("")) else "" end' "$RAW_BODY_FILE" > "$RESP_FILE" 2>/dev/null
+      jq -c '[.choices[0].message.tool_calls[]? | {id: (.id // ""), name: (.function.name // ""), arguments: (if (.function.arguments | type) == "string" then .function.arguments else ((.function.arguments // {}) | tojson) end)}]' "$RAW_BODY_FILE" > "$TOOL_FINAL_FILE" 2>/dev/null
+      if [ "$_mode" = "native" ] && [ -s "$RESP_FILE" ]; then
+        assistant_header
+        cat "$RESP_FILE"
+      fi
+    elif jq -e '(.error? != null) or (.message? != null)' "$RAW_BODY_FILE" >/dev/null 2>&1; then
+      api_error_from_http "$_status" "$RAW_BODY_FILE"
+      return 1
+    else
+      API_ERR_STATUS="$_status"
+      API_ERR_MESSAGE="The provider returned an unexpected response (HTTP $_status). It may not support this endpoint or model."
+      _dbg=$(head -c 300 "$RAW_BODY_FILE" 2>/dev/null | tr '\n' ' ')
+      if [ -n "$_dbg" ]; then API_ERR_MESSAGE="$API_ERR_MESSAGE Body: $_dbg"; fi
+      if [ -s "$JQ_ERR_FILE" ]; then API_ERR_MESSAGE="$API_ERR_MESSAGE (stream parse: $(head -c 200 "$JQ_ERR_FILE" | tr '\n' ' '))"; fi
+      return 1
+    fi
+  elif [ -s "$TOOL_EVENTS_FILE" ]; then
+    jq -s -c '
+      reduce (.[] | .[]) as $d (
+        {};
+        (($d.index // 0) | tostring) as $i |
+        .[$i] = (
+          (.[$i] // {id:"", name:"", arguments:""}) as $cur |
+          {
+            id: (if (($d.id // "") | length) > 0 then $d.id else $cur.id end),
+            name: ($cur.name + ($d.function.name // "")),
+            arguments: ($cur.arguments + (if (($d.function.arguments? // null) | type) == "string" then $d.function.arguments else "" end))
+          }
+        )
+      )
+      | to_entries | sort_by(.key | tonumber? // 0)
+      | map(.value + {id: (if ((.value.id // "") | length) == 0 then "call_\(.key)" else .value.id end)})
+      | map(select(.name != "") | {id, name, arguments})
+    ' "$TOOL_EVENTS_FILE" > "$TOOL_FINAL_FILE" 2>/dev/null || printf '[]\n' > "$TOOL_FINAL_FILE"
+  fi
+
+  if [ "$_mode" = "native" ] && [ -s "$RESP_FILE" ]; then
+    _last=$(tail -c 1 "$RESP_FILE" | od -An -tuC 2>/dev/null | tr -d ' ')
+    if [ "$_last" != "10" ]; then printf '\n'; fi
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Agent
+# ---------------------------------------------------------------------------
+agent_init() {
+  # agent_init PROVIDER_ID MODEL_ID [TOOLS_KNOWN]
+  _ai_provider=$1
+  _ai_model=$2
+  _ai_tools=${3:-}
+  load_provider "$_ai_provider" || { AGENT_ERR_MESSAGE="Unknown provider: $_ai_provider"; return 1; }
+  A_PROVIDER=$_ai_provider
+  A_MODEL=$_ai_model
+  A_NAME=$P_NAME
+  A_NATIVE_TOOLS=$P_NATIVE_TOOLS
+  A_BASE=$(resolve_base) || { AGENT_ERR_MESSAGE=$RESOLVE_ERR; return 1; }
+  A_KEY=$(get_key)
+  A_EXTRA=$(get_extra)
+  if [ "$P_KEY_REQUIRED" = 1 ] && [ -z "$A_KEY" ]; then
+    _first_env=$(printf '%s' "$P_ENVS" | awk '{print $1}')
+    AGENT_ERR_MESSAGE="Missing API key for $P_NAME. Run 'recede --login $A_PROVIDER' or set ${_first_env:-the provider key variable}."
+    return 1
+  fi
+  CHAT_URL="${A_BASE%/}/chat/completions"
+  if [ "$A_NATIVE_TOOLS" = "no" ] || [ "$_ai_tools" = "no" ]; then
+    TOOL_MODE="prompt"
+  else
+    TOOL_MODE="native"
+  fi
+  printf '[]\n' > "$CONV_FILE"
+  return 0
+}
+
+build_system_prompt() {
+  {
+    cat <<EOF
+You are Recede, an AI coding agent working in the user's terminal.
+Workspace root: $WORKDIR
+Operating system: $(uname -s 2>/dev/null || printf 'unknown')
+Today: $(date +%Y-%m-%d 2>/dev/null || printf 'unknown')
+
+You can inspect files, change files and run shell commands with the tools.
+Rules:
+- Work only inside the workspace. Use paths relative to the workspace root.
+- Read a file before you change it when practical.
+- Keep changes focused. Do not undo unrelated work.
+- File writes, edits and shell commands may need user approval. If the user denies a tool, respect it and explain what you wanted to do.
+- Never claim a command or test passed unless you saw its output.
+- Do not invent file contents or tool results. Use tools to check.
+- When you finish, give a short summary of what changed and what you checked.
+- Do not print API keys or other secrets.
+
+Available tools: read_file, write_file, edit_file, list_files, search_files, run_command.
+EOF
+    if [ "$TOOL_MODE" = "prompt" ]; then
+      cat <<'EOF'
+
+TOOL PROTOCOL (text mode):
+This model does not use native function calling in this session. To call a tool, output one or more blocks in exactly this format:
+<tool_call>
+{"name":"read_file","arguments":{"path":"README.md"}}
+</tool_call>
+Rules for tool blocks:
+- Do not wrap the block in a code fence.
+- arguments must be a JSON object with the tool's parameters.
+- After the block or blocks, stop. The tool result comes back as a user message inside <tool_result name="...">...</tool_result>.
+- Do not write fake tool results. Wait for the real result.
+- If no tool is needed, answer normally without a tool block.
+Tool arguments:
+- read_file: {"path":"...","start_line":1,"end_line":200}
+- write_file: {"path":"...","content":"..."}
+- edit_file: {"path":"...","old_text":"...","new_text":"...","replace_all":false}
+- list_files: {"path":".","max_depth":3}
+- search_files: {"pattern":"regex","path":".","glob":"*.ts"}
+- run_command: {"command":"...","timeout_seconds":120}
+EOF
+    else
+      cat <<'EOF'
+
+Use the provided function tools to inspect and change the workspace. Call tools when you need facts about files or command output. After tool results arrive, continue until the task is done.
+EOF
+    fi
+  } > "$SYS_FILE"
+}
+
+build_request_body() {
+  build_system_prompt
+  jq -n --arg model "$A_MODEL" --rawfile sys "$SYS_FILE" --slurpfile conv "$CONV_FILE" \
+    '{model: $model, stream: true, messages: ([{role: "system", content: $sys}] + $conv[0])}' > "$REQ_FILE" || return 1
+  if [ "$TOOL_MODE" = "native" ]; then
+    jq --slurpfile tools "$TOOLS_JSON_FILE" '. + {tools: $tools[0]}' "$REQ_FILE" > "$REQ_FILE.tmp" && mv "$REQ_FILE.tmp" "$REQ_FILE" || return 1
+  fi
+  return 0
+}
+
+conv_append_user_text() {
+  jq -c --arg c "$1" '. + [{role: "user", content: $c}]' "$CONV_FILE" > "$CONV_FILE.tmp" && mv "$CONV_FILE.tmp" "$CONV_FILE"
+}
+
+conv_append_assistant_text() {
+  jq -c --rawfile c "$RESP_FILE" '. + [{role: "assistant", content: $c}]' "$CONV_FILE" > "$CONV_FILE.tmp" && mv "$CONV_FILE.tmp" "$CONV_FILE"
+}
+
+conv_append_assistant_tool() {
+  jq -c --rawfile c "$RESP_FILE" --slurpfile tc "$TOOL_FINAL_FILE" '
+    . + [{
+      role: "assistant",
+      content: (if ($c | length) > 0 then $c else null end),
+      tool_calls: ($tc[0] | map({id, type: "function", function: {name: .name, arguments: .arguments}}))
+    }]
+  ' "$CONV_FILE" > "$CONV_FILE.tmp" && mv "$CONV_FILE.tmp" "$CONV_FILE"
+}
+
+conv_append_tool_result() {
+  jq -c --arg id "$1" --arg name "$2" --rawfile c "$TOOL_RESULT_FILE" \
+    '. + [{role: "tool", tool_call_id: $id, name: $name, content: $c}]' "$CONV_FILE" > "$CONV_FILE.tmp" && mv "$CONV_FILE.tmp" "$CONV_FILE"
+}
+
+conv_append_prompt_result() {
+  jq -c --arg name "$1" --rawfile c "$TOOL_RESULT_FILE" \
+    '. + [{role: "user", content: ("<tool_result name=\"" + $name + "\">\n" + $c + "\n</tool_result>")}]' "$CONV_FILE" > "$CONV_FILE.tmp" && mv "$CONV_FILE.tmp" "$CONV_FILE"
+}
+
+parse_prompt_calls() {
+  _calls_dir="$TMPDIR_R/prompt_calls"
+  rm -rf "$_calls_dir"
+  mkdir -p "$_calls_dir"
+  awk -v dir="$_calls_dir" '
+    BEGIN { RS="</tool_call>"; n=0 }
+    {
+      p=index($0, "<tool_call>")
+      if (p > 0) {
+        s=substr($0, p + 11)
+        gsub(/^[ \t\r\n]+/, "", s)
+        gsub(/[ \t\r\n]+$/, "", s)
+        n++
+        f=sprintf("%s/call_%d.raw", dir, n)
+        printf "%s", s > f
+        close(f)
+      }
+    }
+    END { print n > (dir "/count") }
+  ' "$RESP_FILE"
+  _n=$(cat "$_calls_dir/count" 2>/dev/null)
+  case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+  _ndjson="$TMPDIR_R/prompt_calls.ndjson"
+  : > "$_ndjson"
+  _i=1
+  while [ "$_i" -le "$_n" ]; do
+    _rawf="$_calls_dir/call_$_i.raw"
+    _clean="$_calls_dir/call_$_i.json"
+    sed -e 's/^[[:space:]]*```[a-zA-Z0-9_-]*[[:space:]]*$//' -e 's/^[[:space:]]*```[[:space:]]*$//' "$_rawf" > "$_clean"
+    _name=$(jq -r 'if type == "object" then (.name // empty) else empty end' "$_clean" 2>/dev/null | head -n 1)
+    if [ -n "$_name" ]; then
+      _args=$(jq -c 'if (.arguments? // null) == null then (.parameters? // {}) else .arguments end' "$_clean" 2>/dev/null)
+      if [ -n "$_args" ]; then
+        _args_str=$(printf '%s' "$_args" | jq -r 'if type == "string" then . else tojson end' 2>/dev/null)
+        jq -cn --arg id "prompt_$_i" --arg name "$_name" --arg args "$_args_str" '{id: $id, name: $name, arguments: $args}' >> "$_ndjson"
+      else
+        jq -cn --arg id "prompt_$_i" '{id: $id, name: "invalid_tool_call", arguments: "{}"}' >> "$_ndjson"
+      fi
+    else
+      jq -cn --arg id "prompt_$_i" '{id: $id, name: "invalid_tool_call", arguments: "{}"}' >> "$_ndjson"
+    fi
+    _i=$((_i + 1))
+  done
+  if [ -s "$_ndjson" ]; then
+    jq -s -c '.' "$_ndjson" > "$TOOL_FINAL_FILE" 2>/dev/null || printf '[]\n' > "$TOOL_FINAL_FILE"
+  else
+    printf '[]\n' > "$TOOL_FINAL_FILE"
+  fi
+}
+
+strip_prompt_calls() {
+  awk '
+    BEGIN { inb=0 }
+    {
+      line=$0
+      while (1) {
+        if (!inb) {
+          p=index(line, "<tool_call>")
+          if (p == 0) { print line; break }
+          pre=substr(line, 1, p - 1)
+          if (pre != "") print pre
+          line=substr(line, p + 11)
+          inb=1
+        } else {
+          q=index(line, "</tool_call>")
+          if (q == 0) break
+          line=substr(line, q + 12)
+          inb=0
+        }
+      }
+    }
+  ' "$RESP_FILE" | sed '/./,$!d'
+}
+
+native_tools_unsupported() {
+  case "$API_ERR_STATUS" in
+    400|404|422) ;;
+    *) return 1 ;;
+  esac
+  _hay=$(printf '%s %s' "$API_ERR_MESSAGE" "$API_ERR_RAW" | tr '[:upper:]' '[:lower:]')
+  case "$_hay" in
+    *tool*|*function*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+ensure_resp_newline() {
+  if [ -s "$RESP_FILE" ]; then
+    _last=$(tail -c 1 "$RESP_FILE" | od -An -tuC 2>/dev/null | tr -d ' ')
+    if [ "$_last" != "10" ]; then printf '\n'; fi
+  fi
+}
+
+agent_send() {
+  # agent_send USER_TEXT ; returns 0, 1 (error in AGENT_ERR_MESSAGE), or 130 (interrupted)
+  _user_text=$1
+  AGENT_ERR_MESSAGE=""
+  cp "$CONV_FILE" "$TMPDIR_R/conv_backup.json"
+  if ! conv_append_user_text "$_user_text"; then
+    AGENT_ERR_MESSAGE="Could not update the conversation file."
+    return 1
+  fi
+  _step=0
+  _tools_ran=0
+  while [ "$_step" -lt 24 ]; do
+    _step=$((_step + 1))
+    if ! build_request_body; then
+      AGENT_ERR_MESSAGE="Could not build the API request."
+      cp "$TMPDIR_R/conv_backup.json" "$CONV_FILE"
+      return 1
+    fi
+
+    if [ "$TOOL_MODE" = "native" ]; then
+      api_chat native
+      _rc=$?
+    else
+      api_chat buffer
+      _rc=$?
+    fi
+
+    if [ "$_rc" -ne 0 ]; then
+      if [ "$INTERRUPTED" = 1 ]; then
+        cp "$TMPDIR_R/conv_backup.json" "$CONV_FILE"
+        return 130
+      fi
+      if [ "$TOOL_MODE" = "native" ] && [ "$_tools_ran" = 0 ] && native_tools_unsupported; then
+        TOOL_MODE="prompt"
+        print_note "This model did not accept native tool calls. Switching to text tool mode."
+        continue
+      fi
+      AGENT_ERR_MESSAGE=$API_ERR_MESSAGE
+      if [ "$_tools_ran" = 0 ]; then cp "$TMPDIR_R/conv_backup.json" "$CONV_FILE"; fi
+      return 1
+    fi
+
+    if [ "$TOOL_MODE" = "native" ]; then
+      _calls=$(jq 'length' "$TOOL_FINAL_FILE" 2>/dev/null)
+      case "$_calls" in ''|*[!0-9]*) _calls=0 ;; esac
+      if [ "$_calls" -eq 0 ]; then
+        if [ ! -s "$RESP_FILE" ]; then
+          print_note "The model returned an empty response."
+        fi
+        conv_append_assistant_text
+        return 0
+      fi
+      conv_append_assistant_tool
+      _tools_ran=1
+      jq -c '.[]' "$TOOL_FINAL_FILE" > "$TOOL_ITEMS_FILE" 2>/dev/null
+      while IFS= read -r _tc; do
+        [ -z "$_tc" ] && continue
+        _name=$(printf '%s' "$_tc" | jq -r '.name // empty' 2>/dev/null)
+        _id=$(printf '%s' "$_tc" | jq -r '.id // empty' 2>/dev/null)
+        run_tool_call "$_name" "$_tc"
+        if [ "$INTERRUPTED" = 1 ]; then
+          cp "$TMPDIR_R/conv_backup.json" "$CONV_FILE"
+          return 130
+        fi
+        conv_append_tool_result "$_id" "$_name"
+      done < "$TOOL_ITEMS_FILE"
+    else
+      parse_prompt_calls
+      strip_prompt_calls > "$TMPDIR_R/visible.txt"
+      _calls=$(jq 'length' "$TOOL_FINAL_FILE" 2>/dev/null)
+      case "$_calls" in ''|*[!0-9]*) _calls=0 ;; esac
+      if [ "$_calls" -eq 0 ]; then
+        if [ -s "$RESP_FILE" ]; then
+          assistant_header
+          cat "$RESP_FILE"
+          ensure_resp_newline
+        else
+          print_note "The model returned an empty response."
+        fi
+        conv_append_assistant_text
+        return 0
+      fi
+      if [ -s "$TMPDIR_R/visible.txt" ]; then
+        assistant_header
+        cat "$TMPDIR_R/visible.txt"
+        ensure_resp_newline
+      fi
+      conv_append_assistant_text
+      _tools_ran=1
+      jq -c '.[]' "$TOOL_FINAL_FILE" > "$TOOL_ITEMS_FILE" 2>/dev/null
+      while IFS= read -r _tc; do
+        [ -z "$_tc" ] && continue
+        _name=$(printf '%s' "$_tc" | jq -r '.name // empty' 2>/dev/null)
+        run_tool_call "$_name" "$_tc"
+        if [ "$INTERRUPTED" = 1 ]; then
+          cp "$TMPDIR_R/conv_backup.json" "$CONV_FILE"
+          return 130
+        fi
+        conv_append_prompt_result "$_name"
+      done < "$TOOL_ITEMS_FILE"
+    fi
+  done
+  AGENT_ERR_MESSAGE="Stopped after 24 steps. The task may be too large. Try a smaller request or /clear."
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Setup flows: custom endpoint, extra setting, key login, onboarding
+# ---------------------------------------------------------------------------
+first_env_set() {
+  for _e in $1; do
+    eval "_v=\${$_e:-}"
+    if [ -n "${_v:-}" ]; then printf '%s' "$_e"; return 0; fi
+  done
+  return 0
+}
+
+extra_setup_interactive() {
+  printf '\n  %s %s\n' "$(bold "$P_NAME")" "$(dim 'needs one more setting')" >&2
+  print_note "$P_EXTRA_HINT."
+  printf '  %s %s\n\n' "$(dim 'Set it with env:') " "$(accent2 "$P_EXTRA_ENV")" >&2
+  if [ -n "$P_EXTRA_URL" ]; then
+    open_browser "$P_EXTRA_URL"
+    printf '  %s %s\n\n' "$(dim 'Dashboard:') " "$(underline "$P_EXTRA_URL")" >&2
+  fi
+  while :; do
+    if ! ask_line "  $(textc "$P_EXTRA_HINT") $(accent '›') "; then return 130; fi
+    _ev=$(trim "$ASK_RESULT")
+    if [ -z "$_ev" ]; then
+      print_error "This value is required."
+      continue
+    fi
+    cfg_set_option "$P_ID" "$P_EXTRA_FIELD" "$_ev" || { print_error "Could not update config."; return 1; }
+    if ! save_config; then print_error "Could not save config to $CONFIG_FILE"; return 1; fi
+    printf '  %s %s\n\n' "$(green '✓')" "$(dim 'Saved.')" >&2
+    return 0
+  done
+}
+
+custom_setup() {
+  printf '\n  %s\n' "$(bold 'Add a custom endpoint')" >&2
+  print_note "Use any OpenAI-compatible API. The endpoint must expose /chat/completions and should expose /models."
+  printf '\n' >&2
+
+  _cs_name=""
+  while :; do
+    if ! ask_line "  $(textc 'Name') $(dim '(for example: My API)') $(accent '›') "; then return 130; fi
+    _cs_name=$(trim "$ASK_RESULT")
+    if [ -n "$_cs_name" ]; then break; fi
+    print_error "Enter a name for this endpoint."
+  done
+
+  _cs_base=""
+  while :; do
+    if ! ask_line "  $(textc 'Base URL') $(dim '(usually ends in /v1)') $(accent '›') "; then return 130; fi
+    _cs_base=$(trim "$ASK_RESULT")
+    case "$_cs_base" in
+      http://*|https://*) ;;
+      *) print_error "Base URL must start with http:// or https://"; continue ;;
+    esac
+    _cs_base=${_cs_base%/}
+    break
+  done
+
+  if ! ask_secret "  $(textc 'API key') $(dim '(hidden; leave empty if the endpoint needs no key)') $(accent '›') "; then return 130; fi
+  _cs_key=$ASK_RESULT
+  _cs_req=0
+  if [ -n "$_cs_key" ]; then _cs_req=1; fi
+
+  _slug=$(printf '%s' "$_cs_name" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]\+/\-/g; s/^-//; s/-$//' | cut -c '1-24')
+  [ -z "$_slug" ] && _slug="endpoint"
+  _cs_id="custom-$_slug"
+  _suffix=2
+  while all_provider_ids | grep -Fxq -- "$_cs_id"; do
+    _cs_id="custom-${_slug}-${_suffix}"
+    _suffix=$((_suffix + 1))
+  done
+
+  _req_json="false"
+  [ "$_cs_req" = 1 ] && _req_json="true"
+  CONFIG=$(printf '%s' "$CONFIG" | jq -c --arg id "$_cs_id" --arg name "$_cs_name" --arg base "$_cs_base" --argjson req "$_req_json" \
+    '.customProviders += [{id: $id, name: $name, baseUrl: $base, keyRequired: $req}]') || { print_error "Could not update config."; return 1; }
+  if [ -n "$_cs_key" ]; then cfg_set_key "$_cs_id" "$_cs_key"; fi
+  if ! save_config; then print_error "Could not save config to $CONFIG_FILE"; return 1; fi
+  printf '  %s %s %s\n\n' "$(green '✓')" "$(dim 'Added endpoint:') " "$(textc "$_cs_name")" >&2
+  CUSTOM_ID=$_cs_id
+  return 0
+}
+
+build_provider_menu() {
+  _bpm_file=$1
+  : > "$_bpm_file"
+  all_provider_ids | while IFS= read -r _bpid; do
+    [ -z "$_bpid" ] && continue
+    load_provider "$_bpid" || continue
+    _tag=$(key_status_label)
+    printf '%s|%s|%s|%s\n' "$P_NAME" "$P_BLURB" "$_tag" "$_bpid" >> "$_bpm_file"
+  done
+  printf '%s\n' 'Custom OpenAI-compatible endpoint|Use your own API endpoint|custom|__custom__' >> "$_bpm_file"
+}
+
+build_model_menu() {
+  # build_model_menu TSV_FILE OUT_FILE
+  awk -F "$TAB" '
+    {
+      meta=$2
+      if (meta == "-") meta=""
+      if ($3 == "yes") meta=(meta == "" ? "tools" : meta " · tools")
+      else if ($3 == "no") meta=(meta == "" ? "no native tools" : meta " · no native tools")
+      if ($4 != "" && $4 != $1) meta=(meta == "" ? $4 : meta " · " $4)
+      printf "%s|%s||%s\n", $1, meta, $1
+    }
+  ' "$1" > "$2"
+}
+
+login_flow() {
+  # login_flow PROVIDER_ID [FORCE_PROMPT] [ALLOW_CHANGE_PROVIDER]
+  # Returns 0 on success, 130 on cancel, 2 when the user wants another provider, 1 on error.
+  _lf_id=$1
+  _lf_force=${2:-0}
+  _lf_change=${3:-1}
+  load_provider "$_lf_id" || { print_error "Unknown provider: $_lf_id"; return 1; }
+
+  if [ -n "$P_EXTRA_FIELD" ] && [ -z "$(get_extra)" ]; then
+    extra_setup_interactive || return $?
+  fi
+
+  if [ "$P_LOCAL" = 1 ]; then
+    print_note "$P_NAME is local and needs no key."
+    return 0
+  fi
+  if [ "$P_KEY_REQUIRED" = 0 ] && [ "$_lf_force" != 1 ]; then
+    return 0
+  fi
+  if [ "$P_KEY_REQUIRED" = 1 ] && [ -n "$(get_key)" ] && [ "$_lf_force" != 1 ]; then
+    return 0
+  fi
+
+  if [ -n "$P_KEY_URL" ]; then
+    printf '\n  %s\n' "$(bold "$P_NAME")" >&2
+    print_note "$P_NOTE"
+    printf '  %s %s\n' "$(dim 'Get a key here:') " "$(underline "$P_KEY_URL")" >&2
+    open_browser "$P_KEY_URL"
+    printf '  %s\n\n' "$(dim 'Opened the key page in your browser. If nothing opened, use the link above.')" >&2
+  fi
+
+  _lf_opts="$TMPDIR_R/login_opts.txt"
+  while :; do
+    if [ "$P_KEY_REQUIRED" = 1 ]; then
+      if ! ask_secret "  $(textc "Paste your $P_NAME API key") $(dim '(hidden)') $(accent '›') "; then return 130; fi
+    else
+      if ! ask_secret "  $(textc "Paste your $P_NAME API key") $(dim '(hidden, optional)') $(accent '›') "; then return 130; fi
+    fi
+    _lf_key=$ASK_RESULT
+    if [ -z "$_lf_key" ]; then
+      if [ "$P_KEY_REQUIRED" = 1 ]; then
+        print_error "No key entered. Get a free key at: $P_KEY_URL"
+        continue
+      fi
+      print_note "No key added."
+      return 0
+    fi
+
+    start_spinner "Checking key…"
+    discover_models "$P_ID" "$_lf_key"
+    _lf_rc=$?
+    stop_spinner
+    if [ "$_lf_rc" = 0 ]; then
+      cfg_set_key "$P_ID" "$_lf_key" || { print_error "Could not update config."; return 1; }
+      if ! save_config; then print_error "Could not save config to $CONFIG_FILE"; return 1; fi
+      printf '  %s %s\n' "$(green '✓')" "$(bold 'Key saved.')" >&2
+      _lf_env=$(first_env_set "$P_ENVS")
+      if [ -n "$_lf_env" ]; then
+        print_note "Note: $_lf_env is set in your environment. It takes priority over the saved key."
+      fi
+      printf '\n' >&2
+      return 0
+    fi
+
+    print_error "$DISCOVER_ERR"
+    : > "$_lf_opts"
+    printf '%s\n' 'Try another key|Enter the key again|try|try' >> "$_lf_opts"
+    if [ -n "$P_KEY_URL" ]; then
+      printf 'Open the key page again|%s|open|open\n' "$P_KEY_URL" >> "$_lf_opts"
+    fi
+    if [ "$_lf_change" = 1 ]; then
+      printf '%s\n' 'Choose another provider|Go back to the provider list|back|back' >> "$_lf_opts"
+    fi
+    _lf_choice=$(select_menu "Key was not accepted" "$P_NAME" 0 "$_lf_opts") || return 130
+    case "$_lf_choice" in
+      open)
+        open_browser "$P_KEY_URL"
+        printf '  %s %s\n\n' "$(dim 'Opened:') " "$(underline "$P_KEY_URL")" >&2
+        ;;
+      back) return 2 ;;
+      *) ;;
+    esac
+  done
+}
+
+onboarding() {
+  # onboarding [PROVIDER_ID] [MODEL_OVERRIDE]
+  _ob_target=${1:-}
+  _ob_override=${2:-}
+  print_banner
+  while :; do
+    if [ -z "$_ob_target" ]; then
+      _ob_menu="$TMPDIR_R/provider_menu.txt"
+      build_provider_menu "$_ob_menu"
+      _ob_choice=$(select_menu "Choose a provider" "Free tiers, free models and local models. Keys stay on this machine." 1 "$_ob_menu") || return 130
+      if [ "$_ob_choice" = "__custom__" ]; then
+        custom_setup || { _crc=$?; if [ "$_crc" = 130 ]; then return 130; fi; continue; }
+        _ob_target=$CUSTOM_ID
+      else
+        _ob_target=$_ob_choice
+      fi
+    fi
+
+    if ! load_provider "$_ob_target"; then
+      print_error "Unknown provider: $_ob_target"
+      _ob_target=""; continue
+    fi
+
+    if [ -n "$P_EXTRA_FIELD" ] && [ -z "$(get_extra)" ]; then
+      extra_setup_interactive
+      _erc=$?
+      if [ "$_erc" = 130 ]; then return 130; fi
+      if [ "$_erc" != 0 ]; then _ob_target=""; continue; fi
+    fi
+
+    if [ "$P_KEY_REQUIRED" = 1 ] && [ -z "$(get_key)" ]; then
+      login_flow "$P_ID" 0 1
+      _lrc=$?
+      if [ "$_lrc" = 130 ]; then return 130; fi
+      if [ "$_lrc" = 2 ]; then _ob_target=""; _ob_override=""; continue; fi
+      if [ "$_lrc" != 0 ]; then _ob_target=""; continue; fi
+    fi
+
+    start_spinner "Fetching free models…"
+    discover_models "$P_ID"
+    _drc=$?
+    stop_spinner
+    if [ "$_drc" != 0 ]; then
+      print_error "$DISCOVER_ERR"
+      _dopts="$TMPDIR_R/discover_opts.txt"
+      printf '%s\n' 'Retry|Try the model list again|retry|retry' > "$_dopts"
+      printf '%s\n' 'Choose another provider|Go back to the provider list|back|back' >> "$_dopts"
+      _dch=$(select_menu "Could not load models" "$P_NAME" 0 "$_dopts") || return 130
+      case "$_dch" in
+        back) _ob_target=""; _ob_override=""; continue ;;
+        *) continue ;;
+      esac
+    fi
+    if [ -n "$MODEL_WARNING" ]; then print_note "$MODEL_WARNING"; fi
+
+    if [ ! -s "$MODELS_TSV" ]; then
+      print_error "No free chat models were found for $P_NAME."
+      _ob_target=""; continue
+    fi
+
+    _ob_tools=""
+    if [ -n "$_ob_override" ]; then
+      _ob_model=$_ob_override
+      _ob_tools=$(awk -F "$TAB" -v m="$_ob_model" '$1 == m { print $3; exit }' "$MODELS_TSV")
+    else
+      _ob_mmenu="$TMPDIR_R/model_menu.txt"
+      build_model_menu "$MODELS_TSV" "$_ob_mmenu"
+      _ob_count=$(wc -l < "$MODELS_TSV" | tr -d ' ')
+      _ob_model=$(select_menu "Choose a free model" "$P_NAME · $_ob_count models" 1 "$_ob_mmenu") || return 130
+      _ob_tools=$(awk -F "$TAB" -v m="$_ob_model" '$1 == m { print $3; exit }' "$MODELS_TSV")
+    fi
+
+    cfg_set_str provider "$P_ID" || { print_error "Could not update config."; return 1; }
+    cfg_set_str model "$_ob_model" || { print_error "Could not update config."; return 1; }
+    cfg_set_model_for "$P_ID" "$_ob_model" || { print_error "Could not update config."; return 1; }
+    if ! save_config; then print_error "Could not save config to $CONFIG_FILE"; return 1; fi
+    print_selection_summary "$P_ID" "$_ob_model"
+    LAST_SELECTED_PROVIDER=$P_ID
+    LAST_SELECTED_MODEL=$_ob_model
+    LAST_SELECTED_TOOLS=$_ob_tools
+    return 0
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Slash commands and utility commands
+# ---------------------------------------------------------------------------
+conv_count() {
+  _cc=$(jq 'length' "$CONV_FILE" 2>/dev/null)
+  case "$_cc" in ''|*[!0-9]*) _cc=0 ;; esac
+  printf '%s' "$_cc"
+}
+
+help_row() {
+  # help_row COMMAND ARGS DESCRIPTION
+  _w=$(ui_width)
+  if [ $((25 + ${#3})) -le "$_w" ]; then
+    printf '  %s %s %s\n' "$(accent2 "$(printf '%-10s' "$1")")" "$(dim "$(printf '%-9s' "$2")")" "$(dim "$3")"
+  else
+    printf '  %s %s\n' "$(accent2 "$1")" "$(dim "$2")"
+    printf '%s\n' "$3" | fold -s -w "$((_w - 8))" | while IFS= read -r _hl; do
+      printf '    %s\n' "$(dim "$_hl")"
+    done
+  fi
+}
+
+cmd_help() {
+  printf '\n  %s\n' "$(bold 'Commands')"
+  help_row /model '[id]' 'switch model (picker without an id)'
+  help_row /provider '[id]' 'switch provider (runs key and model setup)'
+  help_row /login '[id]' 'add or replace an API key'
+  help_row /keys '' 'show providers and key status'
+  help_row /logout '[id|all]' 'remove saved keys'
+  help_row /clear '' 'start a new chat with the same model'
+  help_row /tools '' 'list agent tools and approval mode'
+  help_row /yolo '' 'toggle auto-approval for writes and commands'
+  help_row /verbose '' 'show more command output'
+  help_row /status '' 'show provider, model, workspace and tools'
+  help_row /help '' 'show this help'
+  help_row /exit '' 'quit'
+  printf '\n  %s\n' "$(bold 'One-shot and CLI options')"
+  wrap_note 'recede -p "fix the bug in app.sh"       run one request and exit' 4
+  wrap_note 'recede --provider kilo --model kilo-auto/free -p "hi"' 4
+  wrap_note 'recede --list-providers                  show all free providers' 4
+  wrap_note 'recede --models [provider]               list free models' 4
+  wrap_note 'recede --login [provider]                set up a key' 4
+  wrap_note 'recede --doctor                          check your setup' 4
+  printf '\n'
+}
+
+cli_row() {
+  # cli_row FLAG DESCRIPTION
+  _w=$(ui_width)
+  if [ $((27 + ${#2})) -le "$_w" ]; then
+    printf '    %s %s\n' "$(accent2 "$(printf '%-20s' "$1")")" "$(dim "$2")"
+  else
+    printf '    %s\n' "$(accent2 "$1")"
+    printf '%s\n' "$2" | fold -s -w "$((_w - 8))" | while IFS= read -r _cl; do
+      printf '      %s\n' "$(dim "$_cl")"
+    done
+  fi
+}
+
+cmd_cli_help() {
+  printf '\n'
+  if [ "$(ui_width)" -ge 60 ]; then
+    if [ "$C_ON" = 1 ]; then
+      printf '  %s %s  %s\n\n' "$(accent '◢')" "$(gradient_word 'RECEDE')" "$(dim "v$RECEDE_VERSION · free models · one terminal")"
+    else
+      printf '  ◢ RECEDE  v%s · free models · one terminal\n\n' "$RECEDE_VERSION"
+    fi
+  else
+    if [ "$C_ON" = 1 ]; then
+      printf '  %s %s  %s\n' "$(accent '◢')" "$(gradient_word 'RECEDE')" "$(dim "v$RECEDE_VERSION")"
+    else
+      printf '  ◢ RECEDE  v%s\n' "$RECEDE_VERSION"
+    fi
+    wrap_note 'free models · one terminal' 2
+    printf '\n'
+  fi
+  printf '  %s\n' "$(bold 'USAGE')"
+  printf '    recede [options] [prompt]\n\n'
+  printf '  %s\n' "$(bold 'OPTIONS')"
+  cli_row '-p, --print <text>' 'run one request without the chat loop'
+  cli_row '--provider <id>' 'use this provider for this run'
+  cli_row '--model <id>' 'use this model for this run'
+  cli_row '--models [id]' 'list free chat models and exit'
+  cli_row '--list-providers' 'list providers, key status and free notes'
+  cli_row '--login [id]' 'set up a provider key (opens the key page)'
+  cli_row '--logout [id|all]' 'remove saved keys (environment keys stay)'
+  cli_row '--doctor' 'check commands, config and provider access'
+  cli_row '--config' 'show config location and saved providers (not key values)'
+  cli_row '--cwd <dir>' 'workspace folder for tools (default: current folder)'
+  cli_row '--yolo' 'auto-approve file writes, edits and commands'
+  cli_row '--verbose' 'show more command output'
+  cli_row '--no-browser' 'never open a browser during key setup'
+  cli_row '--no-color' 'disable colors'
+  cli_row '-V, --version' 'show version'
+  cli_row '-h, --help' 'show this help'
+  printf '\n'
+  printf '  %s\n' "$(bold 'EXAMPLES')"
+  wrap_note 'recede' 4
+  wrap_note 'recede -p "add a README section for the new flag"' 4
+  wrap_note 'recede --provider kilo --model kilo-auto/free --yolo -p "run the tests"' 4
+  printf '\n'
+  wrap_note 'Providers with free tiers, free models, keyless access and local servers are built in.' 2
+  wrap_note 'Type /help inside the chat for slash commands.' 2
+  printf '\n'
+}
+
+status_styled() {
+  case "$1" in
+    ready) green "$1" ;;
+    'key needed') amber "$1" ;;
+    'no key'|local) accent2 "$1" ;;
+    *) muted "$1" ;;
+  esac
+}
+
+cmd_list_providers() {
+  _w=$(ui_width)
+  if [ "$_w" -ge 78 ]; then
+    printf '\n  %s  %s\n' "$(bold 'Free model providers')" "$(dim 'checked December 2026 · free offers can change')"
+  else
+    printf '\n  %s\n' "$(bold 'Free model providers')"
+    wrap_note 'Checked December 2026. Free offers can change.'
+  fi
+  printf '  %s\n\n' "$(dim "$(repeat_char '─' "$((_w - 4))")")"
+  if [ "$_w" -ge 78 ]; then
+    printf '  %s %s %s %s\n' "$(dim "$(printf '%-23s' 'PROVIDER')")" "$(dim "$(printf '%-13s' 'TYPE')")" "$(dim "$(printf '%-12s' 'KEY')")" "$(dim 'ACCESS')"
+  fi
+  all_provider_ids | while IFS= read -r _lpid; do
+    [ -z "$_lpid" ] && continue
+    load_provider "$_lpid" || continue
+    _st=$(key_status_label)
+    _name_c=$(clip "$P_NAME" 23)
+    _badge_c=$(clip "$P_BADGE" 13)
+    if [ "$_w" -ge 78 ]; then
+      _meta_max=$((_w - 54))
+      if [ "$_meta_max" -lt 20 ]; then _meta_max=20; fi
+      _blurb_c=$(clip "$P_BLURB" "$_meta_max")
+      printf '  %-23s %-13s %-12s %s\n' "$_name_c" "$_badge_c" "$_st" "$_blurb_c"
+    else
+      # Narrow screen: two short lines per provider instead of a wide table.
+      _meta_max=$((_w - 12 - ${#_badge_c} - ${#_st}))
+      printf '  %s\n' "$(bold "$_name_c")"
+      if [ "$_meta_max" -ge 20 ]; then
+        _blurb_c=$(clip "$P_BLURB" "$_meta_max")
+        printf '    %s · %s · %s\n' "$_badge_c" "$_st" "$_blurb_c"
+      else
+        # Very narrow screen: badge and status on one line, blurb wrapped below.
+        printf '    %s · %s\n' "$_badge_c" "$_st"
+        wrap_note "$P_BLURB" 4
+      fi
+    fi
+  done
+  printf '\n'
+  wrap_note 'Set a key: recede --login <provider>  ·  List models: recede --models <provider>  ·  Custom endpoint: run recede'
+  wrap_note 'Left out because free access ended: GitHub Models (retired Jul 2026), Mistral free API, Hugging Face free credits.'
+  printf '\n'
+}
+
+cmd_show_config() {
+  _w=$(ui_width)
+  _vw=$((_w - 15))
+  printf '\n  %s\n' "$(bold 'Recede config')"
+  printf '  %s %s\n' "$(dim "$(printf '%-10s' file)")" "$(clip "$CONFIG_FILE" "$_vw")"
+  printf '  %s %s\n' "$(dim "$(printf '%-10s' provider)")" "$(clip "$(cfg_get '.provider // "(not set)"')" "$_vw")"
+  printf '  %s %s\n' "$(dim "$(printf '%-10s' model)")" "$(clip "$(cfg_get '.model // "(not set)"')" "$_vw")"
+  printf '  %s %s\n' "$(dim "$(printf '%-10s' approvals)")" "$([ "$YOLO" = 1 ] && printf 'auto (--yolo)' || printf 'ask for writes and commands')"
+  printf '  %s\n' "$(dim 'saved keys')"
+  _kc=0
+  for _kid in $(printf '%s' "$CONFIG" | jq -r '.keys | keys[]' 2>/dev/null); do
+    printf '    %s %s\n' "$(dim '·')" "$_kid"
+    _kc=$((_kc + 1))
+  done
+  if [ "$_kc" = 0 ]; then wrap_note '(none stored; environment variables may still provide keys)' 4; fi
+  printf '  %s\n' "$(dim 'custom endpoints')"
+  _cc=0
+  for _cid in $(printf '%s' "$CONFIG" | jq -r '.customProviders[]?.id' 2>/dev/null); do
+    _cname=$(printf '%s' "$CONFIG" | jq -r --arg id "$_cid" '.customProviders[] | select(.id == $id) | .name' 2>/dev/null)
+    printf '    %s %s  %s\n' "$(dim '·')" "$_cid" "$(dim "$_cname")"
+    _cc=$((_cc + 1))
+  done
+  if [ "$_cc" = 0 ]; then printf '    %s\n' "$(dim '(none)')"; fi
+  wrap_note 'API keys are stored with file mode 600. Environment variables take priority over saved keys.'
+  printf '\n'
+}
+
+cmd_logout() {
+  _target=$1
+  if [ "$_target" = "all" ]; then
+    CONFIG=$(printf '%s' "$CONFIG" | jq -c '.keys = {}') || return 1
+    save_config || { print_error "Could not save config."; return 1; }
+    printf '  %s %s\n' "$(green '✓')" "Removed all saved keys."
+  elif [ -n "$_target" ]; then
+    cfg_del_key "$_target" || return 1
+    save_config || { print_error "Could not save config."; return 1; }
+    printf '  %s %s\n' "$(green '✓')" "Removed saved key for $_target."
+  else
+    _cur=$(cfg_get '.provider // empty')
+    if [ -z "$_cur" ]; then
+      print_error "No current provider. Use: recede --logout <provider> or recede --logout all"
+      return 1
+    fi
+    cfg_del_key "$_cur" || return 1
+    save_config || { print_error "Could not save config."; return 1; }
+    printf '  %s %s\n' "$(green '✓')" "Removed saved key for $_cur."
+  fi
+  print_note "Environment variables are not changed. Remove them from your shell profile if needed."
+  return 0
+}
+
+cmd_list_models() {
+  _lp=${1:-${ARG_PROVIDER:-$(cfg_get '.provider // empty')}}
+  if [ -z "$_lp" ]; then
+    print_error "No provider selected. Use: recede --models <provider> or choose a provider first."
+    return 1
+  fi
+  load_provider "$_lp" || { print_error "Unknown provider: $_lp"; return 1; }
+  if ! provider_ready; then
+    print_error "$READY_ERR"
+    return 1
+  fi
+  start_spinner "Fetching free models…"
+  discover_models "$_lp"
+  _drc=$?
+  stop_spinner
+  if [ "$_drc" != 0 ]; then
+    print_error "$DISCOVER_ERR"
+    return 1
+  fi
+  if [ -n "$MODEL_WARNING" ]; then print_note "$MODEL_WARNING"; fi
+  _cnt=$(wc -l < "$MODELS_TSV" | tr -d ' ')
+  _w=$(ui_width)
+  printf '\n  %s\n' "$(bold "$P_NAME")"
+  wrap_note "$_cnt free chat models · source: $MODEL_SOURCE"
+  printf '\n'
+  if [ -t 1 ]; then
+    _id_w=$((_w - 34))
+    if [ "$_id_w" -gt 56 ]; then _id_w=56; fi
+    if [ "$_id_w" -lt 20 ]; then _id_w=20; fi
+    _meta_max=$((_w - _id_w - 6))
+    while IFS="$TAB" read -r _mid _mctx _mtools _mname; do
+      [ -z "$_mid" ] && continue
+      _meta=""
+      [ -n "$_mctx" ] && [ "$_mctx" != "-" ] && _meta="$_mctx"
+      if [ "$_mtools" = "yes" ]; then _meta="${_meta:+$_meta · }tools"; elif [ "$_mtools" = "no" ]; then _meta="${_meta:+$_meta · }no native tools"; fi
+      if [ -n "$_mname" ] && [ "$_mname" != "$_mid" ]; then _meta="${_meta:+$_meta · }$_mname"; fi
+      printf '  %s  %s\n' "$(accent2 "$(clip "$_mid" "$_id_w")")" "$(dim "$(clip "$_meta" "$_meta_max")")"
+    done < "$MODELS_TSV"
+  else
+    cat "$MODELS_TSV"
+  fi
+  printf '\n'
+  wrap_note "Choose one: recede --provider $_lp --model <model-id>"
+  printf '\n'
+  return 0
+}
+
+cmd_doctor() {
+  printf '\n  %s\n\n' "$(bold 'Recede doctor')"
+  _fail=0
+  for _c in sh curl jq base64 awk sed grep find; do
+    if command -v "$_c" >/dev/null 2>&1; then
+      printf '  %s %-8s %s\n' "$(green '✓')" "$_c" "$(dim 'found')"
+    else
+      printf '  %s %-8s %s\n' "$(red '✗')" "$_c" "$(red 'missing')"
+      _fail=1
+    fi
+  done
+  for _c in stty timeout tput; do
+    if command -v "$_c" >/dev/null 2>&1; then
+      printf '  %s %-8s %s\n' "$(green '✓')" "$_c" "$(dim 'found')"
+    else
+      printf '  %s %-8s %s\n' "$(amber '!')" "$_c" "$(dim 'optional, not found')"
+    fi
+  done
+  printf '  %s %-8s %s\n' "$(green '✓')" "config" "$(dim "$CONFIG_FILE")"
+  printf '  %s %-8s %s\n' "$(green '✓')" "workdir" "$(dim "$WORKDIR")"
+  _dp=${ARG_PROVIDER:-$(cfg_get '.provider // empty')}
+  if [ -z "$_dp" ]; then
+    printf '  %s %-8s %s\n\n' "$(amber '!')" "provider" "$(dim 'not selected yet. Run recede to choose one.')"
+    return 1
+  fi
+  if ! load_provider "$_dp"; then
+    printf '  %s %-8s %s\n\n' "$(red '✗')" "provider" "$(red "unknown: $_dp")"
+    return 1
+  fi
+  if provider_ready; then
+    printf '  %s %-8s %s\n' "$(green '✓')" "provider" "$P_NAME ($P_ID) · $(key_status_label)"
+  else
+    printf '  %s %-8s %s\n' "$(red '✗')" "provider" "$READY_ERR"
+    return 1
+  fi
+  _dm=${ARG_MODEL:-$(cfg_get '.model // empty')}
+  printf '  %s %-8s %s\n' "$(green '✓')" "model" "$(dim "${_dm:-(not set)}")"
+  start_spinner "Testing provider access…"
+  discover_models "$_dp"
+  _drc=$?
+  stop_spinner
+  if [ "$_drc" = 0 ]; then
+    _dcnt=$(wc -l < "$MODELS_TSV" | tr -d ' ')
+    printf '  %s %-8s %s\n' "$(green '✓')" "models" "$_dcnt free chat models found (source: $MODEL_SOURCE)"
+    [ -n "$MODEL_WARNING" ] && printf '    %s %s\n' "$(amber '!')" "$(dim "$MODEL_WARNING")"
+  else
+    printf '  %s %-8s %s\n' "$(red '✗')" "models" "$DISCOVER_ERR"
+    _fail=1
+  fi
+  printf '\n'
+  return "$_fail"
+}
+
+cmd_model() {
+  _newarg=$1
+  if [ -z "$A_PROVIDER" ]; then print_error "No active provider."; return 1; fi
+  load_provider "$A_PROVIDER" || { print_error "Unknown provider: $A_PROVIDER"; return 1; }
+  _new_tools=""
+  if [ -n "$_newarg" ]; then
+    _new_model=$_newarg
+  else
+    start_spinner "Fetching free models…"
+    discover_models "$A_PROVIDER"
+    _drc=$?
+    stop_spinner
+    if [ "$_drc" != 0 ]; then print_error "$DISCOVER_ERR"; return 1; fi
+    if [ -n "$MODEL_WARNING" ]; then print_note "$MODEL_WARNING"; fi
+    _mm="$TMPDIR_R/model_menu.txt"
+    build_model_menu "$MODELS_TSV" "$_mm"
+    _cnt=$(wc -l < "$MODELS_TSV" | tr -d ' ')
+    _new_model=$(select_menu "Switch model" "$P_NAME · $_cnt models" 1 "$_mm") || return 130
+    _new_tools=$(awk -F "$TAB" -v m="$_new_model" '$1 == m { print $3; exit }' "$MODELS_TSV")
+  fi
+  [ -z "$_new_model" ] && return 1
+  _oldmode=$TOOL_MODE
+  _newmode="native"
+  if [ "$P_NATIVE_TOOLS" = "no" ] || [ "$_new_tools" = "no" ]; then _newmode="prompt"; fi
+  A_MODEL=$_new_model
+  TOOL_MODE=$_newmode
+  cfg_set_str model "$_new_model" || { print_error "Could not update config."; return 1; }
+  cfg_set_model_for "$A_PROVIDER" "$_new_model" || { print_error "Could not update config."; return 1; }
+  save_config || { print_error "Could not save config."; return 1; }
+  if [ "$_newmode" != "$_oldmode" ] && [ "$(conv_count)" -gt 0 ]; then
+    printf '[]\n' > "$CONV_FILE"
+    print_note "The tool mode changed, so the conversation was cleared."
+  fi
+  printf '  %s %s %s\n' "$(green '✓')" "$(dim 'Model:') " "$(accent2 "$_new_model")"
+  return 0
+}
+
+cmd_provider() {
+  _parg=$1
+  if [ -n "$_parg" ]; then
+    load_provider "$_parg" || { print_error "Unknown provider: $_parg"; return 1; }
+    onboarding "$_parg" ""
+  else
+    onboarding
+  fi
+  _prc=$?
+  if [ "$_prc" = 130 ]; then
+    print_note "Cancelled."
+    return 0
+  fi
+  if [ "$_prc" != 0 ]; then return $_prc; fi
+  if ! agent_init "$LAST_SELECTED_PROVIDER" "$LAST_SELECTED_MODEL" "$LAST_SELECTED_TOOLS"; then
+    print_error "${AGENT_ERR_MESSAGE:-Could not start the selected provider.}"
+    return 1
+  fi
+  print_note "Context cleared for the new provider."
+  print_chat_header
+  return 0
+}
+
+handle_command() {
+  _line=$1
+  _cmd=${_line%% *}
+  _rest=""
+  case "$_line" in
+    *' '*) _rest=$(trim "${_line#* }");;
+  esac
+  case "$_cmd" in
+    /help|/?)
+      cmd_help
+      ;;
+    /model)
+      cmd_model "$_rest"
+      ;;
+    /provider)
+      cmd_provider "$_rest"
+      ;;
+    /login)
+      _lt=${_rest:-$A_PROVIDER}
+      if [ -z "$_lt" ]; then print_error "No provider selected. Use: /login <provider>"; return 0; fi
+      printf '\n'
+      login_flow "$_lt" 1 0
+      _lrc=$?
+      if [ "$_lrc" = 130 ]; then print_note "Cancelled."; elif [ "$_lrc" = 0 ]; then printf '  %s %s\n' "$(green '✓')" "Key setup complete."; fi
+      ;;
+    /keys)
+      cmd_list_providers
+      ;;
+    /logout)
+      printf '\n'
+      cmd_logout "$_rest"
+      ;;
+    /clear|/new)
+      printf '[]\n' > "$CONV_FILE"
+      printf '  %s %s\n' "$(green '✓')" "Conversation cleared."
+      ;;
+    /tools)
+      printf '\n  %s\n' "$(bold 'Agent tools')"
+      printf '  %s %s\n' "$(accent2 'read_file')" "$(dim 'read a file with line numbers')"
+      printf '  %s %s\n' "$(accent2 'write_file')" "$(dim 'create or replace a file (asks first)')"
+      printf '  %s %s\n' "$(accent2 'edit_file')" "$(dim 'replace exact text in a file (asks first)')"
+      printf '  %s %s\n' "$(accent2 'list_files')" "$(dim 'list workspace files, skipping caches')"
+      printf '  %s %s\n' "$(accent2 'search_files')" "$(dim 'regex search with path:line:text')"
+      printf '  %s %s\n' "$(accent2 'run_command')" "$(dim 'run a shell command (asks first)')"
+      printf '\n  %s %s\n' "$(dim 'Approval mode:')" "$([ "$YOLO" = 1 ] && printf 'auto (all writes and commands allowed)' || printf 'ask (use /yolo to auto-approve)')"
+      printf '  %s %s\n' "$(dim 'Tool protocol:')" "$([ "$TOOL_MODE" = native ] && printf 'native function calling' || printf 'text tool blocks')"
+      printf '\n'
+      ;;
+    /yolo)
+      if [ "$YOLO" = 1 ]; then YOLO=0; printf '  %s %s\n' "$(dim 'Approvals:')" "ask for writes and commands"; else YOLO=1; printf '  %s %s\n' "$(amber '! Approvals:')" "auto-approve writes and commands for this session"; fi
+      ;;
+    /verbose)
+      if [ "$VERBOSE" = 1 ]; then VERBOSE=0; printf '  %s %s\n' "$(dim 'Verbose:')" "off"; else VERBOSE=1; printf '  %s %s\n' "$(dim 'Verbose:')" "on (more command output shown)"; fi
+      ;;
+    /status)
+      printf '\n  %s\n' "$(bold 'Session')"
+      printf '  %s %s (%s)\n' "$(dim 'provider ')" "$A_NAME" "$A_PROVIDER"
+      printf '  %s %s\n' "$(dim 'model    ')" "$A_MODEL"
+      printf '  %s %s\n' "$(dim 'workspace')" "$WORKDIR"
+      printf '  %s %s\n' "$(dim 'tools    ')" "$([ "$TOOL_MODE" = native ] && printf 'native function calling' || printf 'text tool blocks')"
+      printf '  %s %s\n' "$(dim 'approvals')" "$([ "$YOLO" = 1 ] && printf 'auto (--yolo)' || printf 'ask')"
+      printf '  %s %s\n' "$(dim 'messages ')" "$(conv_count)"
+      printf '  %s %s\n\n' "$(dim 'config   ')" "$CONFIG_FILE"
+      ;;
+    /cwd)
+      printf '  %s\n' "$WORKDIR"
+      ;;
+    /exit|/quit)
+      EXIT_REQUESTED=1
+      ;;
+    *)
+      print_error "Unknown command: $_cmd. Type /help for commands."
+      ;;
+  esac
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Interactive chat and one-shot print mode
+# ---------------------------------------------------------------------------
+run_chat() {
+  INTERACTIVE=1
+  BUSY=0
+  EXIT_REQUESTED=0
+
+  _pid=$ARG_PROVIDER
+  [ -z "$_pid" ] && _pid=$(cfg_get '.provider // empty')
+  _model=""
+  _tools=""
+
+  if [ -z "$_pid" ]; then
+    onboarding
+    _orc=$?
+    if [ "$_orc" = 130 ]; then
+      printf '  %s\n' "$(dim 'Cancelled.')" >&2
+      return 130
+    fi
+    if [ "$_orc" != 0 ]; then return 1; fi
+    _pid=$LAST_SELECTED_PROVIDER
+    _model=$LAST_SELECTED_MODEL
+    _tools=$LAST_SELECTED_TOOLS
+  else
+    if ! load_provider "$_pid"; then
+      print_error "Unknown provider: $_pid"
+      onboarding
+      _orc=$?
+      if [ "$_orc" != 0 ]; then return $_orc; fi
+      _pid=$LAST_SELECTED_PROVIDER; _model=$LAST_SELECTED_MODEL; _tools=$LAST_SELECTED_TOOLS
+    else
+      if [ -n "$ARG_MODEL" ]; then
+        _model=$ARG_MODEL
+      else
+        if [ "$(cfg_get '.provider // empty')" = "$_pid" ]; then
+          _model=$(cfg_get '.model // empty')
+        fi
+        if [ -z "$_model" ]; then
+          _model=$(printf '%s' "$CONFIG" | jq -r --arg id "$_pid" '.models[$id] // empty' 2>/dev/null)
+        fi
+      fi
+      _need_ob=0
+      if [ -z "$_model" ]; then _need_ob=1; fi
+      if ! provider_ready; then _need_ob=1; fi
+      if [ "$_need_ob" = 1 ]; then
+        onboarding "$_pid" "$ARG_MODEL"
+        _orc=$?
+        if [ "$_orc" = 130 ]; then
+          printf '  %s\n' "$(dim 'Cancelled.')" >&2
+          return 130
+        fi
+        if [ "$_orc" != 0 ]; then return 1; fi
+        _pid=$LAST_SELECTED_PROVIDER; _model=$LAST_SELECTED_MODEL; _tools=$LAST_SELECTED_TOOLS
+      fi
+    fi
+  fi
+
+  if ! agent_init "$_pid" "$_model" "$_tools"; then
+    print_error "${AGENT_ERR_MESSAGE:-Could not start the session.}"
+    return 1
+  fi
+
+  if [ "$NO_CLEAR" != 1 ] && [ -t 1 ]; then
+    printf '%s[2J%s[H' "$ESC" "$ESC"
+  fi
+  print_chat_header
+
+  while :; do
+    EXIT_REQUESTED=0
+    if ! printf '%s' "$(accent '  › ')" >&2; then break; fi
+    if ! IFS= read -r _line; then
+      printf '\n' >&2
+      break
+    fi
+    _line=$(printf '%s' "$_line" | tr -d '\r')
+    if [ -z "$_line" ]; then continue; fi
+    case "$_line" in
+      /exit|/quit) break ;;
+      /*)
+        handle_command "$_line"
+        if [ "$EXIT_REQUESTED" = 1 ]; then break; fi
+        continue
+        ;;
+    esac
+    BUSY=1
+    INTERRUPTED=0
+    agent_send "$_line"
+    _arc=$?
+    BUSY=0
+    if [ "$_arc" = 130 ] || [ "$INTERRUPTED" = 1 ]; then
+      INTERRUPTED=0
+      printf '\n  %s\n' "$(dim '⊘ stopped')" >&2
+    elif [ "$_arc" != 0 ]; then
+      print_error "${AGENT_ERR_MESSAGE:-The request failed.}"
+    fi
+    printf '\n' >&2
+  done
+  return 0
+}
+
+run_print() {
+  INTERACTIVE=0
+  BUSY=0
+  _pid=$ARG_PROVIDER
+  [ -z "$_pid" ] && _pid=$(cfg_get '.provider // empty')
+  if [ -z "$_pid" ]; then
+    print_error "No provider selected. Run 'recede' once to choose one, or pass --provider <id> --model <id>."
+    return 1
+  fi
+  if ! load_provider "$_pid"; then
+    print_error "Unknown provider: $_pid. Use 'recede --list-providers' to see valid IDs."
+    return 1
+  fi
+  if [ -n "$ARG_MODEL" ]; then
+    _model=$ARG_MODEL
+  else
+    _model=""
+    if [ "$(cfg_get '.provider // empty')" = "$_pid" ]; then _model=$(cfg_get '.model // empty'); fi
+    if [ -z "$_model" ]; then _model=$(printf '%s' "$CONFIG" | jq -r --arg id "$_pid" '.models[$id] // empty' 2>/dev/null); fi
+  fi
+  if [ -z "$_model" ]; then
+    print_error "No model selected for $_pid. Pass --model <id>, or run 'recede --models $_pid' to see free models."
+    return 1
+  fi
+  if ! provider_ready; then
+    print_error "$READY_ERR"
+    return 1
+  fi
+  if ! agent_init "$_pid" "$_model" ""; then
+    print_error "${AGENT_ERR_MESSAGE:-Could not start the request.}"
+    return 1
+  fi
+  BUSY=1
+  INTERRUPTED=0
+  agent_send "$ARG_PRINT"
+  _rc=$?
+  BUSY=0
+  if [ "$_rc" = 130 ] || [ "$INTERRUPTED" = 1 ]; then
+    printf '  %s\n' "$(dim '⊘ stopped')" >&2
+    return 130
+  fi
+  if [ "$_rc" != 0 ]; then
+    print_error "${AGENT_ERR_MESSAGE:-The request failed.}"
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing and main
+# ---------------------------------------------------------------------------
+append_prompt() {
+  if [ -z "$ARG_PRINT" ]; then ARG_PRINT=$1; else ARG_PRINT="$ARG_PRINT $1"; fi
+}
+
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) ARG_HELP=1 ;;
+      -V|--version) ARG_VERSION=1 ;;
+      -p|--print)
+        if [ $# -lt 2 ]; then printf 'recede: %s needs a prompt value.\n' "$1" >&2; exit 2; fi
+        shift; append_prompt "$1"
+        ;;
+      --provider)
+        if [ $# -lt 2 ]; then printf 'recede: --provider needs a value.\n' >&2; exit 2; fi
+        shift; ARG_PROVIDER=$1
+        ;;
+      --provider=*) ARG_PROVIDER=${1#*=} ;;
+      --model)
+        if [ $# -lt 2 ]; then printf 'recede: --model needs a value.\n' >&2; exit 2; fi
+        shift; ARG_MODEL=$1
+        ;;
+      --model=*) ARG_MODEL=${1#*=} ;;
+      --cwd)
+        if [ $# -lt 2 ]; then printf 'recede: --cwd needs a folder.\n' >&2; exit 2; fi
+        shift; ARG_CWD=$1
+        ;;
+      --cwd=*) ARG_CWD=${1#*=} ;;
+      --list-providers) ARG_LIST_PROVIDERS=1 ;;
+      --models|--list-models)
+        ARG_LIST_MODELS=1
+        if [ $# -ge 2 ]; then
+          case "$2" in -*) ;; *) ARG_MODELS_PROVIDER=$2; shift ;; esac
+        fi
+        ;;
+      --models=*|--list-models=*) ARG_LIST_MODELS=1; ARG_MODELS_PROVIDER=${1#*=} ;;
+      --login)
+        ARG_LOGIN=1
+        if [ $# -ge 2 ]; then
+          case "$2" in -*) ;; *) ARG_LOGIN_PROVIDER=$2; shift ;; esac
+        fi
+        ;;
+      --login=*) ARG_LOGIN=1; ARG_LOGIN_PROVIDER=${1#*=} ;;
+      --logout)
+        ARG_LOGOUT=1
+        if [ $# -ge 2 ]; then
+          case "$2" in -*) ;; *) ARG_LOGOUT_PROVIDER=$2; shift ;; esac
+        fi
+        ;;
+      --logout=*) ARG_LOGOUT=1; ARG_LOGOUT_PROVIDER=${1#*=} ;;
+      --config|--show-config) ARG_SHOW_CONFIG=1 ;;
+      --doctor) ARG_DOCTOR=1 ;;
+      --yolo|--yes) YOLO=1 ;;
+      --verbose|-v) VERBOSE=1 ;;
+      --no-color) set_no_color ;;
+      --no-browser) NO_BROWSER=1 ;;
+      --no-clear) NO_CLEAR=1 ;;
+      --)
+        shift
+        while [ $# -gt 0 ]; do append_prompt "$1"; shift; done
+        break
+        ;;
+      -*) printf 'recede: unknown option: %s\nTry: recede --help\n' "$1" >&2; exit 2 ;;
+      *) append_prompt "$1" ;;
+    esac
+    shift
+  done
+}
+
+main() {
+  init_color
+  parse_args "$@"
+
+  if [ "$ARG_HELP" = 1 ]; then
+    cmd_cli_help
+    exit 0
+  fi
+  if [ "$ARG_VERSION" = 1 ]; then
+    printf 'recede %s\n' "$RECEDE_VERSION"
+    exit 0
+  fi
+
+  _dir=${ARG_CWD:-$(pwd)}
+  if [ ! -d "$_dir" ]; then
+    printf 'recede: working folder not found: %s\n' "$_dir" >&2
+    exit 2
+  fi
+  WORKDIR=$(cd "$_dir" 2>/dev/null && pwd -P) || { printf 'recede: cannot open working folder: %s\n' "$_dir" >&2; exit 2; }
+
+  IS_TTY=0
+  if [ -t 0 ] && [ -t 1 ]; then IS_TTY=1; fi
+  if [ -r /dev/tty ] && [ -t 0 ]; then
+    ORIG_STTY=$(stty -g < /dev/tty 2>/dev/null || true)
+  fi
+  TMPDIR_R=$(mktemp -d "${TMPDIR:-/tmp}/recede.XXXXXX") || { printf 'recede: could not create a temp folder.\n' >&2; exit 1; }
+  chmod 700 "$TMPDIR_R" 2>/dev/null || true
+
+  trap cleanup EXIT
+  trap on_int INT
+  trap on_term TERM HUP
+
+  init_paths
+  init_runtime
+
+  _rc=0
+  if [ "$ARG_LIST_PROVIDERS" = 1 ]; then
+    cmd_list_providers
+    _rc=0
+  elif [ "$ARG_SHOW_CONFIG" = 1 ]; then
+    cmd_show_config
+    _rc=0
+  elif [ "$ARG_DOCTOR" = 1 ]; then
+    cmd_doctor
+    _rc=$?
+  elif [ "$ARG_LOGOUT" = 1 ]; then
+    cmd_logout "$ARG_LOGOUT_PROVIDER"
+    _rc=$?
+  elif [ "$ARG_LIST_MODELS" = 1 ]; then
+    cmd_list_models "$ARG_MODELS_PROVIDER"
+    _rc=$?
+  elif [ "$ARG_LOGIN" = 1 ]; then
+    if [ ! -r /dev/tty ] || [ -z "$ORIG_STTY" ]; then
+      print_error "recede --login needs an interactive terminal. Run it directly in your terminal."
+      _rc=1
+    elif [ -n "$ARG_LOGIN_PROVIDER" ]; then
+      if ! load_provider "$ARG_LOGIN_PROVIDER"; then
+        print_error "Unknown provider: $ARG_LOGIN_PROVIDER. Use 'recede --list-providers'."
+        _rc=1
+      else
+        login_flow "$ARG_LOGIN_PROVIDER" 1 0
+        _lrc=$?
+        if [ "$_lrc" = 0 ]; then
+          printf '  %s %s\n' "$(green '✓')" "Key setup complete for $P_NAME."
+          _rc=0
+        elif [ "$_lrc" = 130 ]; then
+          printf '  %s\n' "$(dim 'Cancelled.')" >&2
+          _rc=130
+        else
+          _rc=1
+        fi
+      fi
+    else
+      onboarding
+      _orc=$?
+      if [ "$_orc" = 0 ]; then
+        printf '  %s %s\n' "$(green '✓')" "Setup complete. Run 'recede' to start chatting."
+        _rc=0
+      elif [ "$_orc" = 130 ]; then
+        printf '  %s\n' "$(dim 'Cancelled.')" >&2
+        _rc=130
+      else
+        _rc=1
+      fi
+    fi
+  elif [ -n "$ARG_PRINT" ]; then
+    run_print
+    _rc=$?
+  else
+    if [ "$IS_TTY" != 1 ]; then
+      printf 'recede: interactive chat needs a terminal. Use -p "your prompt" for one-shot mode.\n' >&2
+      _rc=2
+    else
+      run_chat
+      _rc=$?
+    fi
+  fi
+
+  cleanup
+  trap - EXIT INT TERM HUP
+  exit "$_rc"
+}
+
+main "$@"
